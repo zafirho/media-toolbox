@@ -1,0 +1,98 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # serve solo per pubblicare le release sui tag v*
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ── Modello di colorizzazione: PyTorch -> ONNX (messo in cache, si rigenera solo se cambia lo script)
+  model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache modello
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: models/colorization_eccv16.onnx
+          key: model-eccv16-${{ hashFiles('tools/export_colorization_onnx.py') }}
+
+      - uses: actions/setup-python@v5
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          python-version: "3.11"
+
+      - name: Esporta modello
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install onnx onnxruntime scikit-image ipython pillow
+          git clone --depth 1 https://github.com/richzhang/colorization colorization_repo
+          python tools/export_colorization_onnx.py colorization_repo models/colorization_eccv16.onnx
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: model
+          path: models/colorization_eccv16.onnx
+          retention-days: 7
+
+  # ── Eseguibile Windows
+  windows:
+    needs: model
+    if: ${{ always() }}   # l'exe si costruisce anche se il modello fallisce
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Compila
+        run: cargo build --release
+
+      - name: Scarica modello
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: model
+          path: models
+
+      - name: Prepara pacchetto
+        shell: pwsh
+        run: |
+          $d = "dist/MediaToolbox"
+          New-Item -ItemType Directory -Force -Path "$d/models" | Out-Null
+          Copy-Item target/release/MediaToolbox.exe $d/
+          Copy-Item LEGGIMI.txt $d/
+          if (Test-Path models/colorization_eccv16.onnx) {
+            Copy-Item models/colorization_eccv16.onnx "$d/models/"
+          } else {
+            Write-Warning "Modello di colorizzazione non disponibile: il modulo Colorizza non funzionera'."
+          }
+          Compress-Archive -Path $d -DestinationPath dist/MediaToolbox-windows-x64.zip -Force
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MediaToolbox-windows-x64
+          path: dist/MediaToolbox/   # GitHub lo comprime gia' in uno zip
+
+      - name: Pubblica release (solo sui tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/MediaToolbox-windows-x64.zip
