@@ -1,0 +1,823 @@
+//! Diagnosi e recupero di video corrotti (porting di diagnosi_recupero_video.py).
+//! Gli originali non vengono mai modificati: i risultati vanno in <nome>_recupero.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+
+use crate::core::ffmpeg::{Ff, p, s};
+use crate::core::job::Job;
+use crate::core::proc::tail;
+use crate::theme;
+use crate::widgets::{self, FileList};
+
+use super::{Category, Env, Tool};
+
+const MB: u64 = 1024 * 1024;
+const H264_OK: [u8; 6] = [1, 5, 6, 7, 8, 9];
+const HEVC_OK: [u8; 9] = [1, 19, 20, 32, 33, 34, 35, 39, 40];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Codec {
+    H264,
+    Hevc,
+}
+impl Codec {
+    fn name(self) -> &'static str {
+        match self {
+            Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BoxInfo {
+    off: u64,
+    size: u64,
+    typ: String,
+    hdr: u64,
+    truncated: bool,
+    invalid: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Esito {
+    Distrutto,
+    Sano,
+    Parziale,
+    Recuperabile,
+    Dubbio,
+}
+
+struct Diag {
+    esito: Esito,
+    mdat: Option<BoxInfo>,
+}
+
+fn file_type(head: &[u8]) -> &'static str {
+    if head.len() >= 8 && &head[4..8] == b"ftyp" {
+        return "MP4/MOV";
+    }
+    if head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return "Matroska/WebM";
+    }
+    if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"AVI " {
+        return "AVI";
+    }
+    if head.starts_with(b"FLV") {
+        return "FLV";
+    }
+    if !head.is_empty() && head.iter().all(|&b| b == 0) {
+        return "intestazione azzerata";
+    }
+    "sconosciuto"
+}
+
+fn zero_fraction(path: &Path, size: u64) -> Result<f64> {
+    if size == 0 {
+        return Ok(1.0);
+    }
+    let n = 48u64;
+    let blk = MB.min(size);
+    let mut f = File::open(path)?;
+    let (mut zeros, mut tot) = (0u64, 0u64);
+    let mut buf = vec![0u8; blk as usize];
+    for i in 0..n {
+        let pos = if n == 1 {
+            0
+        } else {
+            i * (size - blk) / (n - 1)
+        };
+        f.seek(SeekFrom::Start(pos))?;
+        let k = f.read(&mut buf)?;
+        zeros += buf[..k].iter().filter(|&&b| b == 0).count() as u64;
+        tot += k as u64;
+    }
+    Ok(if tot > 0 {
+        zeros as f64 / tot as f64
+    } else {
+        1.0
+    })
+}
+
+fn read_boxes(path: &Path, size: u64) -> Result<Vec<BoxInfo>> {
+    let mut f = File::open(path)?;
+    let mut out = Vec::new();
+    let mut pos = 0u64;
+    while pos + 8 <= size {
+        f.seek(SeekFrom::Start(pos))?;
+        let mut h = [0u8; 8];
+        if f.read(&mut h)? < 8 {
+            break;
+        }
+        let mut sz = u32::from_be_bytes(h[..4].try_into().unwrap()) as u64;
+        let typ = &h[4..8];
+        let mut hl = 8;
+        if sz == 1 {
+            let mut e = [0u8; 8];
+            if f.read(&mut e)? < 8 {
+                break;
+            }
+            sz = u64::from_be_bytes(e);
+            hl = 16;
+        } else if sz == 0 {
+            sz = size - pos;
+        }
+        if !typ.iter().all(|&c| (0x20..=0x7e).contains(&c)) {
+            out.push(BoxInfo {
+                off: pos,
+                size: 0,
+                typ: "??".into(),
+                hdr: hl,
+                truncated: true,
+                invalid: true,
+            });
+            break;
+        }
+        out.push(BoxInfo {
+            off: pos,
+            size: sz,
+            typ: String::from_utf8_lossy(typ).into_owned(),
+            hdr: hl,
+            truncated: pos + sz > size,
+            invalid: false,
+        });
+        if sz < hl {
+            break;
+        }
+        pos += sz;
+    }
+    Ok(out)
+}
+
+fn try_decode(ff: &Ff, path: &Path) -> (u64, Vec<String>) {
+    let args = vec![
+        s("-v"),
+        s("error"),
+        s("-stats"),
+        s("-i"),
+        p(path),
+        s("-map"),
+        s("0:v:0"),
+        s("-f"),
+        s("null"),
+        s("-"),
+    ];
+    let Ok((_, _, err)) = ff.exec(&args) else {
+        return (0, vec![]);
+    };
+    let text = err.replace('\r', "\n");
+    let mut frames = 0;
+    let mut errors = Vec::new();
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(rest) = l.strip_prefix("frame=") {
+            if let Some(n) = rest.split_whitespace().next().and_then(|x| x.parse().ok()) {
+                frames = n;
+            }
+        } else {
+            errors.push(l.to_string());
+        }
+    }
+    (frames, errors)
+}
+
+fn diagnose(ff: &Ff, job: &Job, path: &Path) -> Result<Diag> {
+    job.log("=".repeat(60));
+    job.log(format!("FILE: {}", path.display()));
+    let size = std::fs::metadata(path)?.len();
+    job.log(format!("Dimensione: {:.2} MB", size as f64 / MB as f64));
+    if size == 0 {
+        job.log("ESITO: il file è vuoto (0 byte). Non c'è nulla da recuperare.");
+        return Ok(Diag {
+            esito: Esito::Distrutto,
+            mdat: None,
+        });
+    }
+    let mut head = [0u8; 16];
+    let k = File::open(path)?.read(&mut head)?;
+    let tipo = file_type(&head[..k]);
+    let zeros = zero_fraction(path, size)?;
+    job.log(format!("Tipo (dai primi byte): {tipo}"));
+    job.log(format!(
+        "Byte a zero nel file (campionamento): {:.1}%",
+        zeros * 100.0
+    ));
+    let (mut moov, mut moof, mut mdat) = (false, false, None::<BoxInfo>);
+    let _ = moof;
+    if tipo == "MP4/MOV" {
+        let boxes = read_boxes(path, size)?;
+        job.log("Struttura MP4 (box di primo livello):");
+        for b in &boxes {
+            let note = if b.invalid {
+                " [NON VALIDO: dati illeggibili da qui in poi]"
+            } else if b.truncated {
+                " [TRONCATO: dichiara più byte di quelli presenti]"
+            } else {
+                ""
+            };
+            job.log(format!(
+                "  offset {:>12}  {:<5} {:>10.2} MB{note}",
+                b.off,
+                b.typ,
+                b.size as f64 / MB as f64
+            ));
+        }
+        moov = boxes.iter().any(|b| b.typ == "moov" && !b.truncated);
+        moof = boxes.iter().any(|b| b.typ == "moof");
+        mdat = boxes.iter().find(|b| b.typ == "mdat").cloned();
+        if !moov && !moof {
+            job.log("-> Manca l'indice 'moov': tipico di una registrazione interrotta (crash o spegnimento).");
+        }
+    }
+    let probe = ff.probe(path);
+    job.log(format!(
+        "ffprobe: {}",
+        if probe.is_ok() {
+            "legge il file"
+        } else {
+            "NON riesce a leggere il file"
+        }
+    ));
+    let (mut frames, mut errors) = (0, vec![]);
+    if let Ok(info) = &probe {
+        job.log(format!(
+            "   {} {}x{} {:.2} fps, {:.1} s",
+            info.video_codec, info.width, info.height, info.fps, info.duration
+        ));
+        (frames, errors) = try_decode(ff, path);
+        job.log(format!(
+            "Decodifica di prova: {frames} fotogrammi, {} messaggi di errore",
+            errors.len()
+        ));
+        for e in errors.iter().take(5) {
+            job.log(format!("   - {}", e.chars().take(150).collect::<String>()));
+        }
+    } else if let Err(e) = &probe {
+        job.log(format!("   {}", tail(&format!("{e:#}"), 3)));
+    }
+    let playable = probe.is_ok() && frames > 0;
+    let (esito, msg) = if zeros > 0.97 {
+        (
+            Esito::Distrutto,
+            "il file è quasi tutto zeri: i dati video non ci sono più. Recupero praticamente impossibile.",
+        )
+    } else if playable && errors.is_empty() {
+        (
+            Esito::Sano,
+            "si legge e decodifica senza errori. Non è corrotto (il problema è altrove, es. il lettore).",
+        )
+    } else if playable {
+        (
+            Esito::Parziale,
+            "si legge ma con errori: probabilmente recuperabile in parte.",
+        )
+    } else if mdat.is_some() && !moov && zeros < 0.9 {
+        (
+            Esito::Recuperabile,
+            "mancano gli indici ma i dati video ci sono: recuperabile con la ricostruzione (carving).",
+        )
+    } else if tipo == "sconosciuto" || tipo == "intestazione azzerata" {
+        (
+            Esito::Dubbio,
+            "intestazione illeggibile: provo comunque, ma le possibilità sono basse.",
+        )
+    } else {
+        (Esito::Dubbio, "non è chiaro: provo i tentativi automatici.")
+    };
+    job.log(format!(
+        "\nESITO: {} - {msg}",
+        format!("{esito:?}").to_uppercase()
+    ));
+    Ok(Diag { esito, mdat })
+}
+
+// ─── Recupero 1: copia tollerante ───────────────────────────────────
+
+fn remux_tolerant(ff: &Ff, path: &Path, dir: &Path) -> Option<PathBuf> {
+    let out = dir.join("tentativo1_remux.mkv");
+    let args = vec![
+        s("-y"),
+        s("-v"),
+        s("error"),
+        s("-err_detect"),
+        s("ignore_err"),
+        s("-fflags"),
+        s("+genpts+discardcorrupt+igndts"),
+        s("-analyzeduration"),
+        s("200M"),
+        s("-probesize"),
+        s("200M"),
+        s("-i"),
+        p(path),
+        s("-c"),
+        s("copy"),
+        p(&out),
+    ];
+    let _ = ff.exec(&args);
+    if std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0) < 4096 {
+        return None;
+    }
+    if try_decode(ff, &out).0 > 0 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+// ─── Recupero 2: carving dei fotogrammi da 'mdat' ───────────────────
+
+fn nal_valid(m: &[u8], pos: usize, codec: Codec) -> Option<(usize, u8)> {
+    let n = m.len();
+    if pos + 6 > n {
+        return None;
+    }
+    let l = u32::from_be_bytes(m[pos..pos + 4].try_into().unwrap()) as usize;
+    if !(2..=64 * MB as usize).contains(&l) || pos + 4 + l > n {
+        return None;
+    }
+    let b = m[pos + 4];
+    if b & 0x80 != 0 {
+        return None;
+    }
+    match codec {
+        Codec::H264 => {
+            let t = b & 0x1f;
+            if !H264_OK.contains(&t) {
+                return None;
+            }
+            Some((l, t))
+        }
+        Codec::Hevc => {
+            let t = (b >> 1) & 0x3f;
+            let b2 = m[pos + 5];
+            if !HEVC_OK.contains(&t) || (b2 & 7) == 0 || (((b & 1) << 5) | (b2 >> 3)) != 0 {
+                return None;
+            }
+            Some((l, t))
+        }
+    }
+}
+
+/// Controllo severo per ritrovare l'inizio di un fotogramma dopo dati estranei (es. audio).
+fn plausible(m: &[u8], j: usize, codec: Codec, lmax: usize) -> bool {
+    let Some((l, t)) = nal_valid(m, j, codec) else {
+        return false;
+    };
+    if l > lmax {
+        return false;
+    }
+    let n = m.len();
+    match codec {
+        Codec::H264 if t == 1 || t == 5 => j + 5 < n && m[j + 5] & 0x80 != 0,
+        Codec::Hevc if [1, 19, 20].contains(&t) => j + 6 < n && m[j + 6] & 0x80 != 0,
+        _ => l <= 4096,
+    }
+}
+
+fn extract_nals(
+    m: &[u8],
+    start: usize,
+    end: usize,
+    codec: Codec,
+    limit: Option<usize>,
+    job: Option<&Job>,
+) -> Vec<(usize, usize, u8)> {
+    let mut pos = start;
+    let mut nals = Vec::new();
+    let mut lmax_seen = 0;
+    let m = &m[..end];
+    while pos + 6 <= end {
+        if limit.is_some_and(|l| nals.len() >= l) {
+            break;
+        }
+        if let Some((l, t)) = nal_valid(m, pos, codec) {
+            nals.push((pos + 4, l, t));
+            lmax_seen = lmax_seen.max(l);
+            pos += 4 + l;
+            if let Some(j) = job {
+                if nals.len() % 5000 == 0 {
+                    j.progress(0.2 + 0.6 * (pos - start) as f32 / (end - start).max(1) as f32);
+                    if j.cancelled() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let lmax = (64 * 1024).max(4 * lmax_seen);
+        let lim = (pos + 8 * MB as usize).min(end.saturating_sub(6));
+        match (pos + 1..lim).find(|&j| plausible(m, j, codec, lmax)) {
+            Some(j) => pos = j,
+            None => break,
+        }
+    }
+    nals
+}
+
+fn params_from_reference(ff: &Ff, refp: &Path, codec: Codec) -> Vec<Vec<u8>> {
+    let bsf = match codec {
+        Codec::H264 => "h264_mp4toannexb",
+        Codec::Hevc => "hevc_mp4toannexb",
+    };
+    let tmp = std::env::temp_dir().join("mediatoolbox_rif_parametri.bin");
+    let args = vec![
+        s("-y"),
+        s("-v"),
+        s("error"),
+        s("-i"),
+        p(refp),
+        s("-map"),
+        s("0:v:0"),
+        s("-c"),
+        s("copy"),
+        s("-bsf:v"),
+        s(bsf),
+        s("-frames:v"),
+        s("3"),
+        s("-f"),
+        s(codec.name()),
+        p(&tmp),
+    ];
+    let _ = ff.exec(&args);
+    let Ok(data) = std::fs::read(&tmp) else {
+        return vec![];
+    };
+    let types: &[u8] = match codec {
+        Codec::H264 => &[7, 8],
+        Codec::Hevc => &[32, 33, 34],
+    };
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    // separa sui codici di inizio 00 00 01
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    for (k, &st) in starts.iter().enumerate() {
+        let en = starts.get(k + 1).map(|&e| e - 3).unwrap_or(data.len());
+        let mut x = data[st..en].to_vec();
+        while x.last() == Some(&0) {
+            x.pop();
+        }
+        if x.is_empty() {
+            continue;
+        }
+        let t = match codec {
+            Codec::H264 => x[0] & 0x1f,
+            Codec::Hevc => (x[0] >> 1) & 0x3f,
+        };
+        if types.contains(&t) && !seen.contains(&t) {
+            seen.push(t);
+            out.push(x);
+        }
+    }
+    out
+}
+
+fn carving(
+    ff: &Ff,
+    job: &Job,
+    path: &Path,
+    d: &Diag,
+    dir: &Path,
+    reference: Option<&Path>,
+    fps: f64,
+) -> Result<Option<PathBuf>> {
+    let Some(mdat) = &d.mdat else {
+        job.log("   carving: nessun blocco 'mdat' trovato, salto.");
+        return Ok(None);
+    };
+    let f = File::open(path)?;
+    // SAFETY: file aperto in sola lettura; l'originale non viene modificato durante la lettura.
+    let m = unsafe { memmap2::Mmap::map(&f)? };
+    let size = m.len();
+    let start = (mdat.off + mdat.hdr) as usize;
+    let end = if mdat.size > 0 {
+        size.min((mdat.off + mdat.size) as usize)
+    } else {
+        size
+    };
+    let probe_end = end.min(start + 50 * MB as usize);
+    let a = extract_nals(&m, start, probe_end, Codec::H264, Some(400), None).len();
+    let b = extract_nals(&m, start, probe_end, Codec::Hevc, Some(400), None).len();
+    let codec = if b > a { Codec::Hevc } else { Codec::H264 };
+    job.log(format!(
+        "   carving: codec più plausibile {} (NAL riconosciuti all'inizio: h264={a}, hevc={b})",
+        codec.name().to_uppercase()
+    ));
+    if a.max(b) < 3 {
+        job.log("   carving: nei dati non si riconoscono fotogrammi H.264/HEVC. Formato diverso o dati distrutti.");
+        return Ok(None);
+    }
+    let nals = extract_nals(&m, start, end, codec, None, Some(job));
+    job.check()?;
+    job.log(format!(
+        "   carving: trovate {} unità video in tutto il file",
+        nals.len()
+    ));
+    let param_types: &[u8] = match codec {
+        Codec::H264 => &[7, 8],
+        Codec::Hevc => &[32, 33, 34],
+    };
+    let idr: &[u8] = match codec {
+        Codec::H264 => &[5],
+        Codec::Hevc => &[19, 20],
+    };
+    let in_band = nals.iter().take(300).any(|n| param_types.contains(&n.2));
+    let mut extra = Vec::new();
+    if !in_band {
+        let Some(r) = reference else {
+            job.log("   carving: i parametri del codec non sono nel file. Serve un video di riferimento registrato con le stesse impostazioni.");
+            return Ok(None);
+        };
+        extra = params_from_reference(ff, r, codec);
+        if extra.is_empty() {
+            job.log("   carving: non riesco a leggere i parametri dal file di riferimento (codec diverso?).");
+            return Ok(None);
+        }
+        job.log(format!(
+            "   carving: parametri del codec presi dal file di riferimento ({} blocchi)",
+            extra.len()
+        ));
+    }
+    let raw = dir.join(format!("tentativo2_{}.bin", codec.name()));
+    let sc = [0u8, 0, 0, 1];
+    let mut written = 0;
+    let mut started = false;
+    {
+        let mut o = std::io::BufWriter::new(File::create(&raw)?);
+        for e in &extra {
+            o.write_all(&sc)?;
+            o.write_all(e)?;
+        }
+        for &(pos, l, t) in &nals {
+            if !started {
+                if param_types.contains(&t) || idr.contains(&t) {
+                    started = true;
+                } else {
+                    continue;
+                }
+            }
+            o.write_all(&sc)?;
+            o.write_all(&m[pos..pos + l])?;
+            let is_frame = match codec {
+                Codec::H264 => t == 1 || t == 5,
+                Codec::Hevc => t < 10 || (19..=21).contains(&t),
+            };
+            if is_frame {
+                written += 1;
+            }
+        }
+    }
+    if written == 0 {
+        job.log(
+            "   carving: nessun fotogramma utilizzabile (manca un fotogramma chiave iniziale).",
+        );
+        return Ok(None);
+    }
+    let out = dir.join("tentativo2_recuperato.mp4");
+    let args = vec![
+        s("-y"),
+        s("-v"),
+        s("error"),
+        s("-fflags"),
+        s("+genpts"),
+        s("-f"),
+        s(codec.name()),
+        s("-r"),
+        s(fps),
+        s("-i"),
+        p(&raw),
+        s("-c:v"),
+        s("copy"),
+        s("-movflags"),
+        s("+faststart"),
+        p(&out),
+    ];
+    let _ = ff.exec(&args);
+    if std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0) < 4096 {
+        return Ok(None);
+    }
+    let frames = try_decode(ff, &out).0;
+    job.log(format!(
+        "   carving: ricostruiti {frames} fotogrammi a {fps} fps (senza audio)"
+    ));
+    Ok(if frames > 0 { Some(out) } else { None })
+}
+
+fn repair(
+    ff: &Ff,
+    job: &Job,
+    path: &Path,
+    d: &Diag,
+    reference: Option<&Path>,
+    fps: f64,
+) -> Result<Option<PathBuf>> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let dir = path.with_file_name(format!("{stem}_recupero"));
+    std::fs::create_dir_all(&dir)?;
+    job.log(format!(
+        "\n>>> Tentativi di recupero (risultati in: {})",
+        dir.display()
+    ));
+    job.log(" 1) copia tollerante agli errori in MKV…");
+    if let Some(o) = remux_tolerant(ff, path, &dir) {
+        job.log(format!("    RIUSCITO: {}", o.display()));
+        return Ok(Some(o));
+    }
+    job.log("    non riuscito.");
+    job.log(" 2) ricostruzione dei fotogrammi dai dati grezzi (carving)…");
+    if d.esito == Esito::Distrutto {
+        job.log("    salto: il file è praticamente vuoto.");
+        return Ok(None);
+    }
+    let r = carving(ff, job, path, d, &dir, reference, fps)?;
+    match &r {
+        Some(o) => job.log(format!(
+            "    RIUSCITO: {}. Se i colori risultano sballati usa «Diagnosi e fix colori».",
+            o.display()
+        )),
+        None => job.log("    non riuscito."),
+    }
+    Ok(r)
+}
+
+pub struct Recover {
+    list: FileList,
+    reference: Option<PathBuf>,
+    fps: f64,
+    repair: bool,
+    job: Job,
+}
+
+impl Recover {
+    pub fn new(ctx: &egui::Context) -> Self {
+        Recover {
+            list: FileList::new(&[], "file"),
+            reference: None,
+            fps: 30.0,
+            repair: true,
+            job: Job::new(ctx),
+        }
+    }
+}
+
+impl Tool for Recover {
+    fn id(&self) -> &'static str {
+        "recover"
+    }
+    fn name(&self) -> &'static str {
+        "Recupera video corrotti"
+    }
+    fn icon(&self) -> &'static str {
+        "🩹"
+    }
+    fn category(&self) -> Category {
+        Category::Video
+    }
+    fn description(&self) -> &'static str {
+        "Capisce se un video rotto è recuperabile (struttura MP4, zeri, decodifica di prova) e prova a recuperarlo: copia tollerante o ricostruzione dei fotogrammi dai dati grezzi. Non modifica gli originali."
+    }
+    fn busy(&self) -> bool {
+        self.job.is_running()
+    }
+    fn on_drop(&mut self, paths: Vec<PathBuf>) {
+        self.list.add(paths);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, env: &Env) {
+        let running = self.job.is_running();
+        self.list.toolbar(ui, !running);
+        self.list.list(ui, 140.0, |_, _, _| {});
+        theme::section(ui, "Opzioni");
+        ui.add_enabled_ui(!running, |ui| {
+            ui.checkbox(&mut self.repair, "Prova anche a recuperare (altrimenti solo diagnosi)");
+            widgets::file_row(ui, "Video di riferimento:", &mut self.reference, "Video", crate::core::ffmpeg::VIDEO_EXTS);
+            theme::hint(ui, "Un video che si riproduce, registrato con le STESSE impostazioni (programma, codec, risoluzione). Serve solo se nel file rotto mancano i parametri del codec (tipico di un crash).");
+            ui.horizontal(|ui| {
+                ui.label("Fotogrammi al secondo per la ricostruzione:");
+                ui.add(egui::DragValue::new(&mut self.fps).range(1.0..=240.0));
+            });
+        });
+        ui.add_space(8.0);
+        let can = !running && !self.list.files.is_empty() && env.deps.ff().is_some();
+        if theme::primary(
+            ui,
+            if self.repair {
+                "🩹  Diagnosi e recupero"
+            } else {
+                "🔬  Solo diagnosi"
+            },
+            can,
+        ) {
+            let (ff, files, r, fps, rep) = (
+                env.deps.ff().unwrap(),
+                self.list.files.clone(),
+                self.reference.clone(),
+                self.fps,
+                self.repair,
+            );
+            self.job.start("Diagnosi…", move |job| {
+                let mut summary = Vec::new();
+                for (i, f) in files.iter().enumerate() {
+                    job.check()?;
+                    job.status(format!(
+                        "[{}/{}] {}",
+                        i + 1,
+                        files.len(),
+                        f.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    job.progress(i as f32 / files.len() as f32);
+                    let d = diagnose(&ff, job, f)?;
+                    let mut rec = None;
+                    if rep && d.esito != Esito::Sano {
+                        rec = repair(&ff, job, f, &d, r.as_deref(), fps)?;
+                        if let Some(o) = &rec {
+                            job.add_output(o.clone());
+                        }
+                    }
+                    summary.push(format!(
+                        "{}: {:?}{}",
+                        f.file_name().unwrap_or_default().to_string_lossy(),
+                        d.esito,
+                        rec.map(|o| format!(" -> recuperato: {}", o.display()))
+                            .unwrap_or_default()
+                    ));
+                }
+                job.log(format!(
+                    "\n{}\nRIEPILOGO\n  {}",
+                    "=".repeat(60),
+                    summary.join("\n  ")
+                ));
+                Ok(summary.join(" · "))
+            });
+        }
+        self.job.ui(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nal_h264() {
+        // [len=5][0x65 = IDR][..]
+        let m = [0, 0, 0, 5, 0x65, 0x88, 1, 2, 3, 0, 0, 0, 2, 0x41, 0x9a];
+        assert_eq!(nal_valid(&m, 0, Codec::H264), Some((5, 5)));
+        let v = extract_nals(&m, 0, m.len(), Codec::H264, None, None);
+        assert_eq!(v.len(), 2);
+        assert_eq!(file_type(b"\0\0\0\x18ftypmp42"), "MP4/MOV");
+    }
+
+    fn media() -> Option<(crate::core::ffmpeg::Ff, std::path::PathBuf)> {
+        let dir = std::path::PathBuf::from(std::env::var("MT_MEDIA").ok()?);
+        Some((crate::core::deps::Deps::detect(None).ff()?, dir))
+    }
+
+    #[test]
+    fn recover_real() {
+        let Some((ff, d)) = media() else { return };
+        // simula un crash: MP4 con moov in fondo, troncato (moov perso)
+        let src = d.join("rec_src.mp4");
+        let (ok, _, e) = ff
+            .exec(&[
+                s("-y"),
+                s("-v"),
+                s("error"),
+                s("-i"),
+                p(&d.join("clip.mp4")),
+                s("-c"),
+                s("copy"),
+                p(&src),
+            ])
+            .unwrap();
+        assert!(ok, "{e}");
+        let data = std::fs::read(&src).unwrap();
+        let boxes = read_boxes(&src, data.len() as u64).unwrap();
+        // tieni solo ftyp + mdat (l'indice moov va perso come in un crash)
+        let mut bytes = Vec::new();
+        for b in boxes.iter().filter(|b| b.typ == "ftyp" || b.typ == "mdat") {
+            bytes.extend_from_slice(&data[b.off as usize..(b.off + b.size) as usize]);
+        }
+        let broken = d.join("rec_broken.mp4");
+        std::fs::write(&broken, &bytes).unwrap();
+        let job = Job::new(&egui::Context::default());
+        let diag = diagnose(&ff, &job, &broken).unwrap();
+        assert_eq!(diag.esito, Esito::Recuperabile);
+        // senza parametri in banda serve il riferimento
+        let out = repair(&ff, &job, &broken, &diag, Some(&d.join("clip.mp4")), 25.0).unwrap();
+        let out = out.expect("recupero fallito");
+        let (frames, _) = try_decode(&ff, &out);
+        println!("{} fotogrammi recuperati", frames);
+        assert!(frames >= 140);
+    }
+}
