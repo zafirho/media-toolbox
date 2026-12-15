@@ -1,0 +1,25 @@
+MEDIA TOOLBOX - strumenti video, audio e file per Windows 10/11
+================================================================
+
+AVVIO
+  Doppio clic su MediaToolbox.exe. Non serve installare nulla.
+  Al primo avvio Windows SmartScreen puo' avvisare ("App non riconosciuta"):
+  clic su "Ulteriori informazioni" -> "Esegui comunque".
+
+DIPENDENZE
+  - ffmpeg (obbligatorio per quasi tutti i moduli).
+    Nella pagina "Home e dipendenze" c'e' il pulsante "Installa ffmpeg (winget)".
+    In alternativa: scarica "ffmpeg-release-essentials.zip" da https://www.gyan.dev/ffmpeg/builds/
+    e copia ffmpeg.exe e ffprobe.exe accanto a MediaToolbox.exe (oppure in una cartella "ffmpeg\bin").
+  - VB-Audio Virtual Cable (solo per "Microfono virtuale"): https://vb-audio.com/Cable/
+  - Modello di colorizzazione (solo per "Colorizza"): e' gia' in models\colorization_eccv16.onnx.
+    Se lo sposti, indicalo con "Scegli file modello" nella pagina Home.
+
+MODULI
+  Video:  Converti e comprimi, Unisci video e foto, Schiarisci video, Diagnosi e fix colori,
+          Colorizza (IA), Recupera video corrotti, Estrai fotogrammi nitidi, Miniature in Esplora
+  Audio:  Microfono virtuale
+  File:   Imposta data file, Estrattore HAR
+
+I file si possono trascinare direttamente sulla finestra.
+Impostazioni ed eventuali rapporti di errore: %LOCALAPPDATA%\MediaToolbox
