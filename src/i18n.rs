@@ -22,6 +22,11 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
     T.get_or_init(|| it::PAIRS.iter().copied().collect())
 }
 
+#[cfg(test)]
+pub fn italian_table() -> &'static HashMap<&'static str, &'static str> {
+    table()
+}
+
 /// Language of the Windows user interface (or of the LANG variable elsewhere).
 pub fn system_is_italian() -> bool {
     #[cfg(windows)]

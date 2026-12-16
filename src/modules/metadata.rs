@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow, bail};
 
+use super::meta_template::{Form, form_ui, kind_of};
 use crate::core::job::Job;
 use crate::core::proc;
 use crate::theme;
@@ -132,7 +133,8 @@ pub fn run(exe: &Path, args: &[String], files: &[PathBuf]) -> Result<(bool, Stri
     ));
     let mut text = String::from("-charset\nfilename=utf8\n-charset\nUTF8\n-sep\n");
     text.push_str(SEP);
-    text.push_str("\n-api\nlargefilesupport=1\n");
+    // QuickTimeUTC: video dates are shown and written in local time
+    text.push_str("\n-api\nlargefilesupport=1\n-api\nQuickTimeUTC=1\n");
     for a in args {
         text.push_str(a);
         text.push('\n');
@@ -148,8 +150,26 @@ pub fn run(exe: &Path, args: &[String], files: &[PathBuf]) -> Result<(bool, Stri
     Ok((ok, String::from_utf8_lossy(&out).into_owned(), err))
 }
 
+/// File types ExifTool can write (upper-case extensions), asked once.
+pub fn writable(exe: &Path, file: &Path) -> bool {
+    static W: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = W.get_or_init(|| {
+        proc::run_capture(exe, &["-listwf".to_string()])
+            .map(|(_, out, _)| {
+                String::from_utf8_lossy(&out)
+                    .split_whitespace()
+                    .filter(|w| w.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    let ext = file.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+    list.is_empty() || list.contains(&ext)
+}
+
 pub fn read(exe: &Path, file: &Path) -> Result<Vec<Row>> {
-    let args: Vec<String> = ["-j", "-a", "-G1", "-s", "-struct"].iter().map(|s| s.to_string()).collect();
+    let args: Vec<String> = ["-j", "-a", "-G1", "-s", "-c", "%+.6f"].iter().map(|s| s.to_string()).collect();
     let (ok, out, err) = run(exe, &args, &[file.to_path_buf()])?;
     if !ok && out.trim().is_empty() {
         bail!("{}", err.trim());
@@ -193,6 +213,13 @@ pub struct MetaEditor {
     confirm: Pending,
     pub job: Job,
     reload_after_job: bool,
+    form: Option<Form>,
+    can_write: bool,
+    simple: bool,
+    /// ExifTool found after the program started (installed from here)
+    found: Option<PathBuf>,
+    poll_until: Option<std::time::Instant>,
+    last_poll: std::time::Instant,
 }
 
 impl MetaEditor {
@@ -212,6 +239,12 @@ impl MetaEditor {
             confirm: Pending::None,
             job: Job::new(ctx),
             reload_after_job: false,
+            form: None,
+            can_write: true,
+            simple: true,
+            found: None,
+            poll_until: None,
+            last_poll: std::time::Instant::now(),
         }
     }
 
@@ -220,7 +253,26 @@ impl MetaEditor {
     }
 
     fn n_changes(&self) -> usize {
-        self.rows.iter().filter(|r| r.changed() && !r.readonly).count()
+        self.rows.iter().filter(|r| r.changed() && !r.readonly).count() + self.form.as_ref().map_or(0, Form::n_changes)
+    }
+
+    /// ExifTool path: the one found at start-up, or one installed meanwhile.
+    fn exe(&mut self, exe: Option<&Path>) -> Option<PathBuf> {
+        if let Some(e) = exe {
+            return Some(e.to_path_buf());
+        }
+        if self.found.is_none() {
+            // after "Install", look again every 3 s for 15 minutes
+            if let Some(until) = self.poll_until {
+                if std::time::Instant::now() > until {
+                    self.poll_until = None;
+                } else if self.last_poll.elapsed().as_secs_f32() > 3.0 {
+                    self.last_poll = std::time::Instant::now();
+                    self.found = crate::core::deps::find_tool("exiftool");
+                }
+            }
+        }
+        self.found.clone()
     }
 
     fn load(&mut self, ctx: &egui::Context, exe: &Path, file: &Path) {
@@ -241,11 +293,13 @@ impl MetaEditor {
                 self.loading = None;
                 match r {
                     Ok(rows) => {
+                        self.form = Some(Form::new(kind_of(&f), &rows));
                         self.rows = rows;
                         self.error = None;
                     }
                     Err(e) => {
                         self.rows.clear();
+                        self.form = None;
                         self.error = Some(e);
                     }
                 }
@@ -259,17 +313,24 @@ impl MetaEditor {
         let (Some(exe), Some(cur)) = (exe, cur) else {
             if cur.is_none() {
                 self.rows.clear();
+                self.form = None;
                 self.loaded_for = None;
             }
             return;
         };
         if self.loaded_for.as_deref() != Some(cur) && self.loading.as_deref() != Some(cur) {
+            self.can_write = writable(exe, cur);
             self.load(ctx, exe, cur);
         }
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, exe: Option<&Path>, cur: Option<&Path>, files: &[PathBuf]) {
+        let exe_buf = self.exe(exe);
+        let exe = exe_buf.as_deref();
         self.sync(ui.ctx(), exe, cur);
+        if self.poll_until.is_some() && exe.is_none() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(3));
+        }
         if exe.is_none() {
             theme::notice(
                 ui,
@@ -282,10 +343,19 @@ impl MetaEditor {
                     .clicked()
                 {
                     let _ = proc::open_in_console(WINGET_CMD);
+                    self.poll_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(900));
+                }
+                if ui.button(format!("🔄 {}", tr!("Check again"))).clicked() {
+                    self.found = crate::core::deps::find_tool("exiftool");
                 }
                 ui.hyperlink_to(tr!("or download it manually"), "https://exiftool.org");
             });
-            theme::hint(ui, tr!("When the installation finishes, press “Check again” in Home, or restart the program."));
+            if self.poll_until.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tr!("Waiting for the installation to finish… the editor opens by itself."));
+                });
+            }
             return;
         }
         let Some(cur) = cur else {
@@ -305,6 +375,25 @@ impl MetaEditor {
         if let Some(e) = &self.error {
             theme::notice(ui, theme::error(), e);
         }
+        if !self.can_write {
+            theme::notice(ui, theme::warning(), tr!("ExifTool can read this file type but cannot write it: the metadata are shown only."));
+        }
+        let enabled = !self.job.is_running() && self.can_write;
+        ui.horizontal(|ui| {
+            for (v, label) in [(true, tr!("Common fields")), (false, tr!("All fields (expert)"))] {
+                if ui.add(egui::Button::selectable(self.simple == v, label).min_size(egui::vec2(150.0, 30.0))).clicked() {
+                    self.simple = v;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        if self.simple {
+            if let Some(form) = &mut self.form {
+                theme::hint(ui, tr!("The usual fields of photos and videos from phones and cameras, ready to fill in. Empty = not present in the file; emptying a field deletes it."));
+                ui.add_space(4.0);
+                form_ui(ui, form, &name, enabled);
+            }
+        } else {
 
         // filters
         let mut groups: Vec<String> = Vec::new();
@@ -353,7 +442,6 @@ impl MetaEditor {
         let row_h = ui.spacing().interact_size.y + 4.0;
         let h = crate::widgets::list_height(ui, 0.6, 300.0);
         let accent = theme::accent();
-        let enabled = !self.job.is_running();
         theme::card(ui, |ui| {
             let w = ui.available_width();
             let gap = ui.spacing().item_spacing.x;
@@ -495,13 +583,22 @@ impl MetaEditor {
                 tr!("Lists (keywords, subjects…) are separated by “; ”. Without a group ExifTool picks the usual one for the file type. Changes are written only when you press “Save”."),
             );
         });
+        }
         ui.add_space(6.0);
         let targets: Vec<PathBuf> = if self.all_files { files.to_vec() } else { vec![cur.to_path_buf()] };
-        let ready = !self.job.is_running() && self.loading.is_none();
+        let ready = !self.job.is_running() && self.loading.is_none() && self.can_write;
         let mut action: Option<(Vec<String>, &'static str)> = None;
+        let mut from_names = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr!("Quick actions:"));
-                    let loc = if self.confirm == Pending::Location {
+            if ui
+                .add_enabled(ready, egui::Button::new(format!("📅 {}", tr!("Date from file name"))))
+                .on_hover_text(tr!("Sets the date taken / recording date of each file from its name (IMG_20240715_183012, VID_…, PXL_…, WhatsApp…). Files without a date in the name are skipped."))
+                .clicked()
+            {
+                from_names = true;
+            }
+            let loc = if self.confirm == Pending::Location {
                 format!("⚠ {}", tr!("Click again to confirm"))
             } else {
                 format!("📍 {}", tr!("Remove location (GPS)"))
@@ -539,11 +636,25 @@ impl MetaEditor {
             }
         });
         if let Some((args, title)) = action {
-            self.start(exe, targets, args, title);
+            self.start(exe, targets, title, Box::new(move |_| Some(args.clone())));
+        } else if from_names {
+            self.start(
+                exe,
+                targets,
+                tr!("Setting the dates from the file names…"),
+                Box::new(|f: &Path| {
+                    let name = f.file_name()?.to_string_lossy().into_owned();
+                    let date = super::meta_template::date_from_name(&name)?;
+                    let field = super::meta_template::date_field(kind_of(f))?;
+                    Some(field.write.iter().map(|w| format!("-{w}={date}")).collect())
+                }),
+            );
         }
     }
 
     pub fn footer(&mut self, ui: &mut egui::Ui, exe: Option<&Path>, cur: Option<&Path>, files: &[PathBuf]) {
+        let exe_buf = self.exe(exe);
+        let exe = exe_buf.as_deref();
         let running = self.job.is_running();
         let n = self.n_changes();
         let targets: Vec<PathBuf> = if self.all_files {
@@ -551,7 +662,8 @@ impl MetaEditor {
         } else {
             cur.map(|c| vec![c.to_path_buf()]).unwrap_or_default()
         };
-        let ready = exe.is_some() && !targets.is_empty() && !running && self.loading.is_none();
+        let ready = exe.is_some() && !targets.is_empty() && !running && self.loading.is_none() && self.can_write;
+        let invalid = self.form.as_ref().and_then(Form::invalid);
         let mut save = false;
         let label = if self.all_files && targets.len() > 1 {
             format!("💾  {}", tr!("Save in {n} files", n = targets.len()))
@@ -574,6 +686,9 @@ impl MetaEditor {
                             r.value = r.orig.clone();
                             r.delete = false;
                         }
+                        if let Some(f) = &mut self.form {
+                            f.reset();
+                        }
                     }
                 });
             },
@@ -582,8 +697,12 @@ impl MetaEditor {
                     tr!("ExifTool is missing")
                 } else if targets.is_empty() {
                     tr!("Select a file")
+                } else if !self.can_write {
+                    tr!("This file type cannot be written")
                 } else if n == 0 {
                     tr!("Change at least one field")
+                } else if invalid.is_some() {
+                    tr!("Correct the fields shown in red")
                 } else {
                     ""
                 };
@@ -593,22 +712,32 @@ impl MetaEditor {
             },
         );
         if save {
-            let args = change_args(&self.rows);
-            self.start(exe, targets, args, tr!("Writing the metadata…"));
+            let mut args = change_args(&self.rows);
+            if let Some(f) = &self.form {
+                args.extend(f.args());
+            }
+            self.start(exe, targets, tr!("Writing the metadata…"), Box::new(move |_| Some(args.clone())));
         }
         self.job.ui(ui);
     }
 
-    fn start(&mut self, exe: Option<&Path>, files: Vec<PathBuf>, args: Vec<String>, title: &str) {
+    /// Writes into every file the arguments that `args_for` gives for it
+    /// (`None` = skip the file).
+    fn start(&mut self, exe: Option<&Path>, files: Vec<PathBuf>, title: &str, args_for: Box<dyn Fn(&Path) -> Option<Vec<String>> + Send>) {
         let Some(exe) = exe.map(Path::to_path_buf) else { return };
         self.reload_after_job = true;
         self.job.start(title, move |job| {
             let total = files.len();
-            let (mut ok, mut bad) = (0, 0);
+            let (mut ok, mut bad, mut skipped) = (0, 0, 0);
             // one file at a time: progress, cancel and a clear log for each file
             for (i, f) in files.iter().enumerate() {
                 job.check()?;
                 let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let Some(args) = args_for(f) else {
+                    skipped += 1;
+                    job.log(format!("– {name}: {}", tr!("skipped")));
+                    continue;
+                };
                 match write(&exe, &args, std::slice::from_ref(f)) {
                     Ok(msg) => {
                         ok += 1;
@@ -624,10 +753,10 @@ impl MetaEditor {
                 }
                 job.progress((i + 1) as f32 / total as f32);
             }
-            if bad > 0 && ok == 0 {
+            if ok == 0 && bad + skipped > 0 {
                 bail!(tr!("No file was changed: see the details below"));
             }
-            Ok(tr!("{ok} files updated, {err} unchanged", ok = ok, err = bad))
+            Ok(tr!("{ok} files updated, {err} unchanged", ok = ok, err = bad + skipped))
         });
     }
 }

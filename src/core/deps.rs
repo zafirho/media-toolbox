@@ -38,6 +38,54 @@ fn exe_name(name: &str) -> String {
 
 /// Cerca un eseguibile: accanto all'exe, in sottocartelle tipiche, nel PATH,
 /// e nelle cartelle dove winget installa ffmpeg (cosi' funziona anche senza riavviare).
+/// Directories of the user and system PATH read from the registry (not the
+/// copy this process received when it started).
+#[cfg(windows)]
+fn fresh_path_dirs() -> Vec<PathBuf> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    fn read(root: HKEY, key: &str) -> Option<String> {
+        let (k, v) = (wide(key), wide("Path"));
+        let mut size: u32 = 0;
+        // REG_EXPAND_SZ values are expanded (%SystemRoot%…) by RegGetValueW
+        let r = unsafe {
+            RegGetValueW(root, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut size)
+        };
+        if r != 0 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; size as usize / 2 + 1];
+        let mut size2 = (buf.len() * 2) as u32;
+        let r = unsafe {
+            RegGetValueW(root, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size2)
+        };
+        if r != 0 {
+            return None;
+        }
+        let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..n]))
+    }
+    let mut out = Vec::new();
+    for (root, key) in [
+        (HKEY_CURRENT_USER, "Environment"),
+        (HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"),
+    ] {
+        if let Some(p) = read(root, key) {
+            out.extend(p.split(';').map(|d| d.trim().trim_matches('"')).filter(|d| !d.is_empty()).map(PathBuf::from));
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn fresh_path_dirs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 pub fn find_tool(name: &str) -> Option<PathBuf> {
     let file = exe_name(name);
     let here = exe_dir();
@@ -49,6 +97,18 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             candidates.push(dir.join(&file));
+        }
+    }
+    // PATH as it is now in the registry: programs installed after this one
+    // started (winget, installers) are found without a restart.
+    for dir in fresh_path_dirs() {
+        candidates.push(dir.join(&file));
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(pf) = std::env::var_os(var) {
+            let pf = PathBuf::from(pf);
+            candidates.push(pf.join("ExifTool").join(&file));
+            candidates.push(pf.join("Programs").join("ExifTool").join(&file));
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {

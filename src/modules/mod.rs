@@ -13,6 +13,7 @@ pub mod convert;
 pub mod file_dates;
 pub mod har;
 pub mod merge;
+pub mod meta_template;
 pub mod metadata;
 pub mod recover;
 pub mod sharp_frames;

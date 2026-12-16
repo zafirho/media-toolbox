@@ -260,7 +260,6 @@ impl Ff {
         Ok(image::load_from_memory(&out)?.to_rgba8())
     }
 
-    /// Fotogramma grezzo in un formato pixel fisso (gray, yuv420p, rgb24...).
     /// Size of the frames ffmpeg decodes (rotation already applied) and a
     /// filter that forces exactly that size, so raw readers never get frames
     /// of a different shape (rotated phone videos, odd streams…).
@@ -269,6 +268,7 @@ impl Ff {
         (w, h, format!("scale={w}:{h}:flags=bicubic,setsar=1"))
     }
 
+    /// Fotogramma grezzo in un formato pixel fisso (gray, yuv420p, rgb24...).
     pub fn grab_raw(&self, path: &Path, t: f64, vf: &str, pix_fmt: &str) -> Result<Vec<u8>> {
         let mut args = vec![
             s("-v"),
