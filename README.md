@@ -18,7 +18,7 @@ adjustable text size.
 | Set file dates | Created/modified/accessed dates, also from video metadata |
 | HAR extractor | Extracts files from browser HAR archives |
 
-Requires [FFmpeg](https://ffmpeg.org) (the app can install it with winget).
+Requires [FFmpeg](https://ffmpeg.org) (the app can install it with winget). Optional: [ExifTool](https://exiftool.org) for the advanced metadata editor.
 
 Support the project: https://ko-fi.com/zafirho
 

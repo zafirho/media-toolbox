@@ -9,6 +9,8 @@ pub struct Deps {
     pub ffmpeg: Option<PathBuf>,
     pub ffprobe: Option<PathBuf>,
     pub model: Option<PathBuf>,
+    /// ExifTool (advanced metadata editor), optional.
+    pub exiftool: Option<PathBuf>,
     /// Filtri disponibili nella build di ffmpeg trovata.
     pub filters: std::collections::HashSet<String>,
 }
@@ -61,9 +63,13 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
         let pkgs = local.join("Microsoft").join("WinGet").join("Packages");
         if let Ok(rd) = std::fs::read_dir(&pkgs) {
             for e in rd.flatten() {
-                if e.file_name().to_string_lossy().contains("FFmpeg") {
+                let dn = e.file_name().to_string_lossy().to_lowercase();
+                let key = name.trim_end_matches("(-k)").to_lowercase();
+                if dn.contains(&key) {
+                    candidates.push(e.path().join(&file));
                     if let Ok(inner) = std::fs::read_dir(e.path()) {
                         for i in inner.flatten() {
+                            candidates.push(i.path().join(&file));
                             candidates.push(i.path().join("bin").join(&file));
                         }
                     }
@@ -116,6 +122,10 @@ impl Deps {
             ffmpeg,
             ffprobe,
             model: find_model(custom_model),
+            exiftool: find_tool("exiftool").or_else(|| find_tool("exiftool(-k)")).or_else(|| {
+                [r"C:\Program Files\ExifTool\ExifTool.exe", r"C:\Program Files (x86)\ExifTool\ExifTool.exe"]
+                    .iter().map(PathBuf::from).find(|p| p.is_file())
+            }),
             filters,
         }
     }

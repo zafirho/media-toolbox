@@ -104,8 +104,9 @@ fn frame_yuv(
     t: f64,
     w: usize,
     h: usize,
+    fit: &str,
 ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-    let d = ff.grab_raw(path, t, "", "yuv420p").ok()?;
+    let d = ff.grab_raw(path, t, fit, "yuv420p").ok()?;
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let n = w * h + 2 * cw * ch;
     if d.len() < n {
@@ -153,12 +154,12 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 fn analyze(ff: &Ff, path: &Path) -> Result<Report> {
     let info = ff.probe(path)?;
-    let (w, h) = (info.width as usize, info.height as usize);
+    let (w, h, fit) = crate::core::ffmpeg::Ff::raw_size(&info);
     let rows: Vec<Row> = POSITIONS
         .par_iter()
         .filter_map(|&pos| {
             let t = (info.duration * pos).max(0.0);
-            let (yd, u, v) = frame_yuv(ff, path, t, w, h)?;
+            let (yd, u, v) = frame_yuv(ff, path, t, w, h, &fit)?;
             let (mu, su) = stats(&u);
             let (mv, sv) = stats(&v);
             Some(Row {

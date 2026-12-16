@@ -18,8 +18,8 @@ use crate::widgets::{self, FileList};
 
 use super::{Category, Env, Tool};
 
-const PW: u32 = 640;
-const PH: u32 = 360;
+const PW: u32 = 1280;
+const PH: u32 = 720;
 const CLIP_FRAMES: u32 = 9;
 const CLIP_MID: u32 = 4;
 const DEFAULT_TARGET: f64 = 0.43;
@@ -135,7 +135,7 @@ fn residual_noise(g: &[u8], cw: usize, ch: usize) -> f64 {
 
 fn analyze(ff: &Ff, path: &Path, info: &MediaInfo, job: Option<&Job>) -> Result<Stats> {
     let dur = info.duration;
-    let n = clamp(dur, 12.0, 90.0) as usize;
+    let n = clamp(dur / 4.0, 12.0, 48.0) as usize;
     let (cw, ch) = (info.width.min(256) as usize, info.height.min(256) as usize);
     let done = AtomicUsize::new(0);
     struct Rec {
@@ -648,6 +648,12 @@ pub struct Brighten {
     last_req: Option<(String, String, i64, bool, PathBuf)>,
     pv_info: String,
     analyzed_for: Option<PathBuf>,
+    /// quick ffprobe of the selected video: the preview starts without waiting for the analysis
+    media: Option<(PathBuf, MediaInfo)>,
+    media_slot: Arc<Mutex<Option<(PathBuf, Result<MediaInfo, String>)>>>,
+    probed_for: Option<PathBuf>,
+    split_view: bool,
+    split: f32,
 }
 
 impl Brighten {
@@ -663,7 +669,7 @@ impl Brighten {
             preset: 1,
             auto_each: true,
             tab: Tab::Light,
-            crop_view: true,
+            crop_view: false,
             pos: 50.0,
             vlc: [2.9, 0.88, 0.94, 1.4],
             cur: None,
@@ -678,6 +684,11 @@ impl Brighten {
             last_req: None,
             pv_info: String::new(),
             analyzed_for: None,
+            media: None,
+            media_slot: Default::default(),
+            probed_for: None,
+            split_view: true,
+            split: 0.5,
         }
     }
 
@@ -712,22 +723,18 @@ impl Brighten {
         if !tip.is_empty() {
             r.on_hover_text(tip);
         }
-        ui.add(
-            egui::Slider::new(v, lo..=hi)
-                .step_by(step)
-                .fixed_decimals(if step >= 0.5 {
-                    1
-                } else if step >= 0.05 {
-                    2
-                } else {
-                    3
-                }),
-        );
+        let dec = if step >= 0.5 {
+            1
+        } else if step >= 0.05 {
+            2
+        } else {
+            3
+        };
+        widgets::slider(ui, v, lo..=hi, step, Some(dec), "");
         ui.end_row();
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, env: &Env) {
-        ui.spacing_mut().slider_width = (ui.available_width() * 0.45).clamp(200.0, 520.0);
         ui.horizontal(|ui| {
             for (t, n) in [
                 (Tab::Light, format!("☀ {}", tr!("Light"))),
@@ -759,10 +766,10 @@ impl Brighten {
                     Self::slider(ui, tr!("Contrast (as in VLC)"), "", &mut p.contrast, 0.5, 1.8, 0.01);
                     Self::slider(ui, tr!("Brightness (VLC value − 1)"), "", &mut p.brightness, -0.3, 0.3, 0.005);
                     Self::slider(ui, tr!("Adapt to each scene"), tr!("0 = same gamma for the whole video; 1 = gamma follows how dark each scene is"), &mut p.dynamic, 0.0, 1.0, 0.05);
-                    ui.label(tr!("Automatic exposure")).on_hover_text(tr!("Stretches the brightness range frame by frame (ffmpeg “normalize” filter)"));
-                    ui.horizontal(|ui| {
-                        ui.add_enabled(env.deps.has_filter("normalize"), egui::Checkbox::new(&mut p.normalize, ""));
-                        ui.add_enabled(p.normalize, egui::Slider::new(&mut p.norm_smooth, 0.0..=100.0).text(tr!("smoothness")));
+                    ui.add_enabled(env.deps.has_filter("normalize"), egui::Checkbox::new(&mut p.normalize, tr!("Automatic exposure (smoothness)")))
+                        .on_hover_text(tr!("Stretches the brightness range frame by frame (ffmpeg “normalize” filter)"));
+                    ui.add_enabled_ui(p.normalize, |ui| {
+                        widgets::slider(ui, &mut p.norm_smooth, 0.0..=100.0, 1.0, Some(0), "");
                     });
                     ui.end_row();
                     Self::slider(ui, tr!("Target brightness (auto)"), tr!("Used by the automatic analysis to compute the gamma"), &mut self.target, 0.20, 0.70, 0.01);
@@ -797,9 +804,11 @@ impl Brighten {
                         .enumerate()
                         {
                             ui.label(*n);
-                            ui.add(
+                            ui.add_sized(
+                                [widgets::VALUE_W, ui.spacing().interact_size.y],
                                 egui::DragValue::new(&mut self.vlc[i])
                                     .speed(0.01)
+                                    .fixed_decimals(2)
                                     .range(0.0..=10.0),
                             );
                         }
@@ -935,7 +944,7 @@ impl Brighten {
                     .spacing([16.0, 10.0])
                     .show(ui, |ui| {
                         ui.label(tr!("Quality (CRF, lower = better)"));
-                        ui.add(egui::Slider::new(&mut self.crf, 16..=28));
+                        widgets::slider(ui, &mut self.crf, 16..=28, 1.0, None, "");
                         ui.end_row();
                         ui.label(tr!("Maximum size (vs original)"))
                             .on_hover_text(tr!(
@@ -983,7 +992,7 @@ impl Brighten {
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 80.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6.0, p.bg);
-        let Some((_, info, _)) = &self.cur else {
+        let Some((_, info)) = &self.media else {
             return;
         };
         let dur = info.duration;
@@ -1032,7 +1041,7 @@ impl Brighten {
     }
 
     fn request_preview(&mut self, env: &Env) {
-        let Some((f, info, _)) = &self.cur else {
+        let Some((f, info)) = &self.media else {
             return;
         };
         let dur = info.duration;
@@ -1060,8 +1069,8 @@ impl Brighten {
             src: f.clone(),
             t,
             crop: self.crop_view,
-            w: info.width,
-            h: info.height,
+            w: info.disp_width,
+            h: info.disp_height,
             vf_fixed,
             vf_base,
         });
@@ -1098,31 +1107,42 @@ impl Tool for Brighten {
     fn ui(&mut self, ui: &mut egui::Ui, env: &Env) {
         *self.ff_slot.lock().unwrap() = env.deps.ff();
         if let Some(Ok((f, info, st, p, sched))) = self.analysis_out.lock().unwrap().take() {
+            // keep the values the user may have changed meanwhile only if the analysis is for another file
             self.p = p;
             self.sched = sched;
             self.cur = Some((f, info, st));
             self.last_req = None;
         }
+        if let Some((f, r)) = self.media_slot.lock().unwrap().take() {
+            match r {
+                Ok(info) => self.media = Some((f, info)),
+                Err(e) => self.pv_info = tr!("Preview error: {e}", e = e),
+            }
+            self.last_req = None;
+        }
         let sel = self.list.current().cloned();
-        if sel.is_some()
-            && sel != self.analyzed_for
-            && !self.analysis.is_running()
-            && env.deps.ff().is_some()
-        {
-            self.analyzed_for = sel;
+        if let (Some(f), Some(ff)) = (&sel, env.deps.ff()) {
+            if Some(f) != self.probed_for.as_ref() {
+                // quick read of the video: the preview appears at once
+                self.probed_for = Some(f.clone());
+                self.media = None;
+                self.tex = [None, None, None];
+                let (f, slot, ctx) = (f.clone(), self.media_slot.clone(), env.ctx.clone());
+                std::thread::spawn(move || {
+                    let r = ff.probe(&f).map_err(|e| format!("{e:#}"));
+                    *slot.lock().unwrap() = Some((f, r));
+                    ctx.request_repaint();
+                });
+            }
+        }
+        if sel.is_some() && sel != self.analyzed_for && !self.analysis.is_running() && env.deps.ff().is_some() {
+            self.analyzed_for = sel.clone();
             self.analyze_current(env);
         }
 
         theme::group(ui, tr!("Videos"), |ui| {
             self.list.toolbar(ui, !self.job.is_running());
-            self.list
-                .list(ui, widgets::list_height(ui, 0.14, 100.0), |_, _, _| {});
-            theme::hint(
-                ui,
-                tr!(
-                    "Click a video to analyse it and preview it. The automatic values are a starting point: adjust them while watching the preview."
-                ),
-            );
+            self.list.list(ui, widgets::list_height(ui, 0.12, 90.0), |_, _, _| {});
         });
         self.analysis.ui(ui);
 
@@ -1141,39 +1161,59 @@ impl Tool for Brighten {
                 };
             }
         }
-        if self.cur.is_some() {
-            self.request_preview(env);
-            ui.add_space(8.0);
+        ui.add_space(8.0);
+        if self.media.is_none() {
             theme::card(ui, |ui| {
-                let w = (ui.available_width() - 24.0) / 3.0;
-                let titles = [
-                    tr!("Original"),
-                    tr!("Gamma only (VLC style)"),
-                    tr!("Corrected"),
-                ];
-                ui.columns(3, |cols| {
-                    for (i, title) in titles.iter().enumerate() {
-                        cols[i].vertical_centered(|ui| {
-                            ui.label(egui::RichText::new(*title).strong());
-                            match &self.tex[i] {
-                                Some(t) => {
-                                    widgets::show_texture_fit(ui, t, w, w * 0.62);
-                                }
-                                None => {
-                                    ui.add_sized([w, w * 0.56], egui::Spinner::new());
-                                }
-                            }
-                        });
-                    }
+                widgets::empty_hint(ui, 120.0, if sel.is_some() { tr!("Reading the video…") } else {
+                    tr!("Add a video: a preview of the chosen frame shows, live, the effect of every slider.")
                 });
+            });
+        } else {
+            self.request_preview(env);
+            let dur = self.media.as_ref().map(|m| m.1.duration).unwrap_or(0.0);
+            theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(tr!("Preview")).size(17.0).strong().color(theme::accent_text()));
+                    ui.separator();
+                    ui.radio_value(&mut self.split_view, true, tr!("Before / after (drag the line)"));
+                    ui.radio_value(&mut self.split_view, false, tr!("Three side by side"));
+                    ui.separator();
+                    ui.radio_value(&mut self.crop_view, false, tr!("Whole frame"));
                     ui.radio_value(&mut self.crop_view, true, tr!("100% detail (real pixels)"));
-                    ui.radio_value(&mut self.crop_view, false, tr!("Whole frame (reduced)"));
                 });
+                let max_h = widgets::list_height(ui, 0.5, 260.0);
+                if self.split_view {
+                    self.split_ui(ui, max_h);
+                } else {
+                    let w = (ui.available_width() - 24.0) / 3.0;
+                    let titles = [tr!("Original"), tr!("Gamma only (VLC style)"), tr!("Corrected")];
+                    ui.columns(3, |cols| {
+                        for (i, title) in titles.iter().enumerate() {
+                            cols[i].vertical_centered(|ui| {
+                                ui.label(egui::RichText::new(*title).strong());
+                                match &self.tex[i] {
+                                    Some(t) => { widgets::show_texture_fit(ui, t, w, max_h); }
+                                    None => { ui.add_sized([w, w * 0.56], egui::Spinner::new()); }
+                                }
+                            });
+                        }
+                    });
+                }
+                // frame choice
                 ui.horizontal(|ui| {
-                    ui.label(tr!("Position in the video"));
-                    ui.spacing_mut().slider_width = (ui.available_width() - 90.0).max(150.0);
-                    ui.add(egui::Slider::new(&mut self.pos, 0.0..=100.0).suffix(" %"));
+                    let t = dur * self.pos / 100.0;
+                    let mut step = |ui: &mut egui::Ui, label: &str, tip: &str, d: f64| {
+                        if ui.button(label).on_hover_text(tip).clicked() && dur > 0.0 {
+                            self.pos = ((t + d) / dur * 100.0).clamp(0.0, 100.0);
+                        }
+                    };
+                    step(ui, "⏪", tr!("10 seconds back"), -10.0);
+                    step(ui, "◀", tr!("1 second back"), -1.0);
+                    step(ui, "▶", tr!("1 second forward"), 1.0);
+                    step(ui, "⏩", tr!("10 seconds forward"), 10.0);
+                    ui.label(egui::RichText::new(format!("{} / {}", mmss(t), mmss(dur))).monospace());
+                    ui.spacing_mut().slider_width = (ui.available_width() - 20.0).max(150.0);
+                    ui.add(egui::Slider::new(&mut self.pos, 0.0..=100.0).show_value(false)).on_hover_text(tr!("Choose the frame to preview"));
                 });
                 theme::hint(ui, &self.pv_info);
                 ui.label(egui::RichText::new(tr!("Gamma over time (scene adaptation)")).strong());
@@ -1185,27 +1225,86 @@ impl Tool for Brighten {
     }
 
     fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
-        let running = self.job.is_running() || self.analysis.is_running();
-        ui.horizontal(|ui| {
-            let base = if env.deps.ff().is_none() { tr!("ffmpeg is missing") } else if running { tr!("Please wait…") } else { "" };
-            let r1 = if !base.is_empty() { base } else if self.cur.is_none() { tr!("Add a video and wait for the analysis") } else { "" };
-            if ui.add_enabled(r1.is_empty(), egui::Button::new(egui::RichText::new(format!("▶ {}", tr!("Try 10 seconds"))).size(16.0)).min_size(egui::vec2(150.0, 40.0)))
-                .on_hover_text(tr!("Really converts 10 seconds from the chosen position and opens them in your player"))
-                .on_disabled_hover_text(r1)
-                .clicked()
-            {
-                self.start(env, true);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let r2 = if !base.is_empty() { base } else if self.list.files.is_empty() { tr!("Add at least one video") } else { "" };
-                if theme::primary(ui, &format!("☀  {}", tr!("Convert all")), r2.is_empty(), r2) {
-                    self.start(env, false);
-                }
-                theme::hint(ui, tr!("Saved next to the originals with “_bright” in the name"));
-            });
-        });
+        let running = self.job.is_running();
+        let base = if env.deps.ff().is_none() { tr!("ffmpeg is missing") } else if running { tr!("Please wait…") } else { "" };
+        let r1 = if !base.is_empty() { base } else if self.media.is_none() { tr!("Add a video first") } else { "" };
+        let r2 = if !base.is_empty() { base } else if self.list.files.is_empty() { tr!("Add at least one video") } else { "" };
+        let (mut trial, mut all) = (false, false);
+        widgets::footer_bar(
+            ui,
+            220.0,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    trial = ui
+                        .add_enabled(r1.is_empty(), egui::Button::new(egui::RichText::new(format!("▶ {}", tr!("Try 10 seconds"))).size(16.0)).min_size(egui::vec2(150.0, 40.0)))
+                        .on_hover_text(tr!("Really converts 10 seconds from the chosen position and opens them in your player"))
+                        .on_disabled_hover_text(r1)
+                        .clicked();
+                    theme::hint(ui, tr!("Saved next to the originals with “_bright” in the name"));
+                });
+            },
+            |ui| all = theme::primary(ui, &format!("☀  {}", tr!("Convert all")), r2.is_empty(), r2),
+        );
+        if trial {
+            self.start(env, true);
+        }
+        if all {
+            self.start(env, false);
+        }
         self.job.ui(ui);
     }
+}
+
+impl Brighten {
+    /// Before/after view: original on the left of the line, corrected on the right.
+    fn split_ui(&mut self, ui: &mut egui::Ui, max_h: f32) {
+        let p = theme::pal();
+        let (Some(orig), Some(fixed)) = (self.tex[0].clone(), self.tex[2].clone()) else {
+            let w = ui.available_width();
+            let (r, _) = ui.allocate_exact_size(egui::vec2(w, (w * 9.0 / 16.0).min(max_h)), egui::Sense::hover());
+            ui.painter().rect_filled(r, 6.0, egui::Color32::BLACK);
+            ui.put(r, egui::Spinner::new().size(36.0));
+            return;
+        };
+        let s = orig.resolution_vec2();
+        let scale = (ui.available_width() / s.x).min(max_h / s.y);
+        let size = s * scale;
+        ui.vertical_centered(|ui| {
+            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+            if (resp.dragged() || resp.clicked()) && resp.interact_pointer_pos().is_some() {
+                let x = resp.interact_pointer_pos().unwrap().x;
+                self.split = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            }
+            let painter = ui.painter_at(rect);
+            let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            painter.image(orig.id(), rect, full, egui::Color32::WHITE);
+            let xs = rect.left() + rect.width() * self.split;
+            let right = egui::Rect::from_min_max(egui::pos2(xs, rect.top()), rect.max);
+            let uv = egui::Rect::from_min_max(egui::pos2(self.split, 0.0), egui::pos2(1.0, 1.0));
+            painter.image(fixed.id(), right, uv, egui::Color32::WHITE);
+            painter.line_segment([egui::pos2(xs, rect.top()), egui::pos2(xs, rect.bottom())], egui::Stroke::new(3.0, egui::Color32::WHITE));
+            let c = egui::pos2(xs, rect.center().y);
+            painter.circle_filled(c, 16.0, p.accent);
+            painter.circle_stroke(c, 16.0, egui::Stroke::new(2.0, egui::Color32::WHITE));
+            painter.text(c, egui::Align2::CENTER_CENTER, "◀▶", egui::FontId::proportional(13.0), egui::Color32::WHITE);
+            let tag = |pos: egui::Pos2, align: egui::Align2, text: &str| {
+                let galley = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(15.0), egui::Color32::WHITE);
+                let r = align.anchor_size(pos, galley.size()).expand(6.0);
+                painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(170));
+                painter.galley(r.min + egui::vec2(6.0, 6.0), galley, egui::Color32::WHITE);
+            };
+            tag(rect.left_top() + egui::vec2(12.0, 12.0), egui::Align2::LEFT_TOP, tr!("Original"));
+            tag(rect.right_top() + egui::vec2(-12.0, 12.0), egui::Align2::RIGHT_TOP, tr!("Corrected"));
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+        });
+    }
+}
+
+fn mmss(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
 }
 
 #[derive(Clone)]
@@ -1225,11 +1324,11 @@ impl Brighten {
     fn start(&mut self, env: &Env, trial: bool) {
         let Some(ff) = env.deps.ff() else { return };
         let files = if trial {
-            self.cur.iter().map(|c| c.0.clone()).collect()
+            self.media.iter().map(|c| c.0.clone()).collect()
         } else {
             self.list.files.clone()
         };
-        let dur = self.cur.as_ref().map(|c| c.1.duration).unwrap_or(0.0);
+        let dur = self.media.as_ref().map(|c| c.1.duration).unwrap_or(0.0);
         let st = Settings {
             crf: self.crf,
             cap: CAPS[self.cap].1,

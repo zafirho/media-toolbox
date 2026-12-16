@@ -391,28 +391,28 @@ impl Tool for Har {
             let e = self.entries.lock().unwrap();
             e.iter().filter(|x| self.visible(x) && x.selected).count()
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!running, |ui| {
-                widgets::folder_row(ui, tr!("Save to:"), &mut self.dest, tr!("choose a folder"));
-                ui.checkbox(
-                    &mut self.keep_tree,
-                    tr!("Recreate the folder structure (site\\path\\file)"),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let reason = if n_sel == 0 {
-                    tr!("Select at least one file")
-                } else if self.dest.is_none() {
-                    tr!("Choose the destination folder")
-                } else {
-                    ""
-                };
-                if theme::primary(
-                    ui,
-                    &format!("⬇  {}", tr!("Extract")),
-                    !running && reason.is_empty(),
-                    reason,
-                ) {
+        let reason = if n_sel == 0 {
+            tr!("Select at least one file")
+        } else if self.dest.is_none() {
+            tr!("Choose the destination folder")
+        } else {
+            ""
+        };
+        let mut clicked = false;
+        let (dest, keep_tree) = (&mut self.dest, &mut self.keep_tree);
+        widgets::footer_bar(
+            ui,
+            200.0,
+            |ui| {
+                ui.add_enabled_ui(!running, |ui| {
+                    widgets::folder_row(ui, tr!("Save to:"), dest, tr!("choose a folder"));
+                    ui.checkbox(keep_tree, tr!("Recreate the folder structure (site\\path\\file)"));
+                });
+            },
+            |ui| clicked = theme::primary(ui, &format!("⬇  {}", tr!("Extract")), !running && reason.is_empty(), reason),
+        );
+        {
+            if clicked {
                     let entries = self.entries.lock().unwrap();
                     let chosen: Vec<Entry> = entries
                         .iter()
@@ -459,9 +459,8 @@ impl Tool for Har {
                         job.add_output(dest.clone());
                         Ok(tr!("Files saved: {ok}, errors: {err}", ok = ok, err = err))
                     });
-                }
-            });
-        });
+            }
+        }
         self.job.ui(ui);
     }
 }

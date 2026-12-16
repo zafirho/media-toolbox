@@ -112,7 +112,7 @@ impl Tool for SharpFrames {
                     ui.add_enabled_ui(!running, |ui| {
                         egui::Grid::new("sf").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                             ui.label(tr!("Frames checked per second"));
-                            ui.add(egui::Slider::new(&mut self.per_sec, 1..=30));
+                            widgets::slider(ui, &mut self.per_sec, 1..=30, 1.0, None, "");
                             ui.end_row();
                             ui.label(tr!("Mode"));
                             ui.vertical(|ui| {
@@ -124,7 +124,7 @@ impl Tool for SharpFrames {
                             });
                             ui.end_row();
                             ui.label(tr!("Sharpness threshold")).on_hover_text(tr!("Higher = more selective. Each file name contains its sharpness value, so you can tune it."));
-                            ui.add(egui::Slider::new(&mut self.threshold, 0.0..=500.0).step_by(5.0));
+                            widgets::slider(ui, &mut self.threshold, 0.0..=500.0, 5.0, Some(0), "");
                             ui.end_row();
                         });
                     });
@@ -135,33 +135,28 @@ impl Tool for SharpFrames {
 
     fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
         let running = self.job.is_running();
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!running, |ui| {
-                widgets::folder_row(
-                    ui,
-                    tr!("Save to:"),
-                    &mut self.out_dir,
-                    tr!("next to each video (a “_frames” folder)"),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let reason = if env.deps.ff().is_none() {
-                    tr!("ffmpeg is missing")
-                } else if self.list.files.is_empty() {
-                    tr!("Add at least one video")
-                } else {
-                    ""
-                };
-                if theme::primary(
-                    ui,
-                    &format!("📸  {}", tr!("Extract")),
-                    !running && reason.is_empty(),
-                    reason,
-                ) {
-                    self.start(env);
-                }
-            });
-        });
+        let reason = if env.deps.ff().is_none() {
+            tr!("ffmpeg is missing")
+        } else if self.list.files.is_empty() {
+            tr!("Add at least one video")
+        } else {
+            ""
+        };
+        let mut clicked = false;
+        let out_dir = &mut self.out_dir;
+        widgets::footer_bar(
+            ui,
+            200.0,
+            |ui| {
+                ui.add_enabled_ui(!running, |ui| {
+                    widgets::folder_row(ui, tr!("Save to:"), out_dir, tr!("next to each video (a “_frames” folder)"));
+                });
+            },
+            |ui| clicked = theme::primary(ui, &format!("📸  {}", tr!("Extract")), !running && reason.is_empty(), reason),
+        );
+        if clicked {
+            self.start(env);
+        }
         self.job.ui(ui);
     }
 }
@@ -181,7 +176,7 @@ impl SharpFrames {
             for (fi, video) in files.iter().enumerate() {
                 job.check()?;
                 let info = ff.probe(video)?;
-                let (w, h) = (info.width as usize, info.height as usize);
+                let (w, h, fit) = crate::core::ffmpeg::Ff::raw_size(&info);
                 let step = ((info.fps / per_sec as f64) as usize).max(1);
                 let stem = video
                     .file_stem()
@@ -200,7 +195,7 @@ impl SharpFrames {
                     s("-map"),
                     s("0:v:0"),
                     s("-vf"),
-                    format!("select='not(mod(n,{step}))'"),
+                    format!("select='not(mod(n,{step}))',{fit}"),
                     s("-fps_mode"),
                     s("vfr"),
                     s("-f"),
@@ -308,5 +303,37 @@ mod tests {
         }
         assert_eq!(sharpness(&flat, w, h), 0.0);
         assert!(sharpness(&check, w, h) > 1000.0);
+    }
+}
+
+#[cfg(test)]
+mod rotated {
+    /// Rotated phone videos: the raw frames must have the displayed shape,
+    /// otherwise every row is shifted and the JPGs are coloured stripes.
+    #[test]
+    fn rotated_video_frames_are_upright() {
+        let Some(ff) = crate::core::deps::Deps::detect(None).ff() else { return };
+        let dir = std::env::temp_dir().join("mt_rot_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("src.mp4");
+        let rot = dir.join("rot.mp4");
+        let run = |a: &[&str]| {
+            std::process::Command::new(&ff.ffmpeg).args(a).output().unwrap().status.success()
+        };
+        assert!(run(&["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10", "-t", "1",
+            "-pix_fmt", "yuv420p", src.to_str().unwrap()]));
+        if !run(&["-v", "error", "-y", "-display_rotation", "90", "-i", src.to_str().unwrap(), "-c", "copy", rot.to_str().unwrap()]) {
+            return; // old ffmpeg without -display_rotation
+        }
+        let info = ff.probe(&rot).unwrap();
+        let (w, h, fit) = crate::core::ffmpeg::Ff::raw_size(&info);
+        assert_eq!((w, h), (180, 320));
+        let d = ff.grab_raw(&rot, 0.0, &fit, "rgb24").unwrap();
+        assert_eq!(d.len(), w * h * 3);
+        // same picture as ffmpeg's own PNG of that frame
+        let png = ff.grab_raw(&rot, 0.0, "", "rgb24").unwrap();
+        assert_eq!(png.len(), d.len());
+        let diff: u64 = png.iter().zip(&d).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs() as u64).sum();
+        assert!(diff / (d.len() as u64) < 3, "frames differ");
     }
 }

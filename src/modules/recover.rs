@@ -51,6 +51,10 @@ enum Esito {
     Partial,
     Recoverable,
     Unclear,
+    /// Decodes fine, but the timeline is broken (holes, timestamps going
+    /// back, audio/video out of step): typical of videos joined by copying
+    /// streams. Players such as VLC can freeze or crash on them.
+    Timeline,
 }
 
 struct Diag {
@@ -192,6 +196,7 @@ fn esito_name(e: &Esito) -> &'static str {
         Esito::Partial => tr!("PARTIAL"),
         Esito::Recoverable => tr!("RECOVERABLE"),
         Esito::Unclear => tr!("UNCLEAR"),
+        Esito::Timeline => tr!("BROKEN TIMELINE"),
     }
 }
 
@@ -276,11 +281,39 @@ fn diagnose(ff: &Ff, job: &Job, path: &Path) -> Result<Diag> {
         job.log(format!("   {}", tail(&format!("{e:#}"), 3)));
     }
     let playable = probe.is_ok() && frames > 0;
+    // time-stamp complaints are a timeline problem, not damaged pictures
+    let is_ts = |l: &str| {
+        l.contains("monotonic") || l.contains("Last message repeated") || l.contains("Non-monotonous")
+    };
+    let ts_msgs = errors.iter().filter(|l| is_ts(l)).count();
+    errors.retain(|l| !is_ts(l));
+    let mut issues = Vec::new();
+    if playable {
+        issues = timeline_issues(ff, path);
+        if ts_msgs > 0 {
+            issues.push(tr!("{n} warnings about time stamps that do not increase", n = ts_msgs));
+        }
+        if issues.is_empty() {
+            job.log(tr!("Timeline: continuous, audio and video in step"));
+        } else {
+            job.log(tr!("Timeline problems ({n}):", n = issues.len()));
+            for i in &issues {
+                job.log(format!("   - {i}"));
+            }
+        }
+    }
     let (esito, msg) = if zeros > 0.97 {
         (
             Esito::Destroyed,
             tr!(
                 "the file is almost all zeros: the video data is gone. Recovery is practically impossible."
+            ),
+        )
+    } else if playable && errors.is_empty() && !issues.is_empty() {
+        (
+            Esito::Timeline,
+            tr!(
+                "the pictures are intact, but the timeline has holes or jumps (typical of videos joined without re-encoding): players like VLC can freeze, skip or crash. Repairable by rebuilding the timeline."
             ),
         )
     } else if playable && errors.is_empty() {
@@ -319,6 +352,129 @@ fn diagnose(ff: &Ff, job: &Job, path: &Path) -> Result<Diag> {
         esito_name(&esito)
     ));
     Ok(Diag { esito, mdat })
+}
+
+// ─── Timeline (holes, timestamps going back, audio/video out of step) ───
+
+struct Pk {
+    t: Option<f64>,
+    dur: f64,
+}
+
+/// Packets of one stream in file order (dts, or pts when dts is missing).
+fn packets(ff: &Ff, path: &Path, sel: &str) -> Vec<Pk> {
+    let args: Vec<String> = [
+        "-v", "error", "-select_streams", sel, "-show_entries",
+        "packet=dts_time,pts_time,duration_time", "-of", "csv=p=0",
+    ]
+    .iter()
+    .map(|x| x.to_string())
+    .chain([p(path)])
+    .collect();
+    let Ok((_, out, _)) = crate::core::proc::run_capture(&ff.ffprobe, &args) else {
+        return vec![];
+    };
+    String::from_utf8_lossy(&out)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            // order of the fields in the output: pts, dts, duration
+            let f: Vec<Option<f64>> = l.split(',').map(|x| x.trim().parse().ok()).collect();
+            let pts = f.first().copied().flatten();
+            let dts = f.get(1).copied().flatten();
+            Pk { t: dts.or(pts), dur: f.get(2).copied().flatten().unwrap_or(0.0) }
+        })
+        .collect()
+}
+
+/// (first time, end time, problems) of one stream.
+fn stream_issues(pk: &[Pk], kind: &str) -> (f64, f64, Vec<String>) {
+    let mut out = Vec::new();
+    let mut durs: Vec<f64> = pk.iter().map(|x| x.dur).filter(|d| *d > 0.0).collect();
+    durs.sort_by(|a, b| a.total_cmp(b));
+    let nominal = durs.get(durs.len() / 2).copied().unwrap_or(0.04);
+    let hole = (nominal * 4.0).max(0.25);
+    let missing = pk.iter().filter(|x| x.t.is_none()).count();
+    if missing > 0 {
+        out.push(tr!("{kind}: {n} packets without time stamps", kind = kind, n = missing));
+    }
+    let ts: Vec<(f64, f64)> = pk.iter().filter_map(|x| x.t.map(|t| (t, x.dur))).collect();
+    let (mut holes, mut back) = (0usize, 0usize);
+    for w in ts.windows(2) {
+        let (a, b) = (w[0].0, w[1].0);
+        if b < a - 1e-4 {
+            back += 1;
+            if back <= 3 {
+                out.push(tr!("{kind}: time goes back at {t} ({a} → {b} s)", kind = kind,
+                    t = mmss(a), a = format!("{a:.3}"), b = format!("{b:.3}")));
+            }
+        } else if b - a > hole {
+            holes += 1;
+            if holes <= 5 {
+                out.push(tr!("{kind}: hole of {d} s at {t}", kind = kind,
+                    d = format!("{:.2}", b - a - w[0].1.max(0.0)), t = mmss(a)));
+            }
+        }
+    }
+    if back > 3 {
+        out.push(tr!("{kind}: … {n} jumps back in total", kind = kind, n = back));
+    }
+    if holes > 5 {
+        out.push(tr!("{kind}: … {n} holes in total", kind = kind, n = holes));
+    }
+    let first = ts.iter().map(|x| x.0).fold(f64::INFINITY, f64::min);
+    let end = ts.iter().map(|x| x.0 + x.1).fold(f64::NEG_INFINITY, f64::max);
+    (first, end, out)
+}
+
+fn mmss(t: f64) -> String {
+    let t = t.max(0.0);
+    format!("{:02}:{:05.2}", (t / 60.0) as u64, t % 60.0)
+}
+
+/// Problems in the timeline of the first video and audio streams.
+pub(crate) fn timeline_issues(ff: &Ff, path: &Path) -> Vec<String> {
+    let v = packets(ff, path, "v:0");
+    let a = packets(ff, path, "a:0");
+    let mut out = Vec::new();
+    if v.len() < 2 {
+        return out;
+    }
+    let (v0, v1, mut iv) = stream_issues(&v, tr!("video"));
+    out.append(&mut iv);
+    if a.len() >= 2 {
+        let (a0, a1, mut ia) = stream_issues(&a, tr!("audio"));
+        out.append(&mut ia);
+        if (a0 - v0).abs() > 0.3 {
+            out.push(tr!("audio and video start {d} s apart", d = format!("{:.2}", (a0 - v0).abs())));
+        }
+        if (a1 - v1).abs() > 0.5 {
+            out.push(tr!("audio ends at {a}, video at {v}", a = mmss(a1), v = mmss(v1)));
+        }
+    }
+    out
+}
+
+/// Re-encodes onto a clean timeline: constant frame rate (holes filled by
+/// repeating the last frame), audio re-synchronised and padded with silence,
+/// one frame size for the whole video.
+fn timeline_fix(ff: &Ff, job: &Job, path: &Path, out: &Path, base: f32, span: f32) -> Result<()> {
+    let info = ff.probe(path)?;
+    let fps = if info.fps > 0.0 && !info.fps_str.is_empty() { info.fps_str.clone() } else { "30".into() };
+    let (w, h) = ((info.disp_width.max(2) & !1), (info.disp_height.max(2) & !1));
+    let vf = format!(
+        "fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+    );
+    let args = vec![
+        s("-y"), s("-fflags"), s("+genpts+discardcorrupt"), s("-i"), p(path),
+        s("-map"), s("0:v:0"), s("-map"), s("0:a:0?"), s("-map_metadata"), s("0"),
+        s("-vf"), vf, s("-fps_mode"), s("cfr"),
+        s("-c:v"), s("libx264"), s("-preset"), s("medium"), s("-crf"), s("18"),
+        s("-af"), s("aresample=async=1000:first_pts=0,apad"),
+        s("-c:a"), s("aac"), s("-b:a"), s("192k"), s("-ar"), s("48000"),
+        s("-shortest"), s("-movflags"), s("+faststart"), p(out),
+    ];
+    ff.run(&args, job, info.duration, base, span)
 }
 
 // ─── Recupero 1: copia tollerante ───────────────────────────────────
@@ -662,9 +818,30 @@ fn repair(
         "\n>>> Recovery attempts (results in: {d})",
         d = dir.display()
     ));
+    if d.esito == Esito::Timeline {
+        let _ = std::fs::remove_dir(&dir);
+        let out = path.with_file_name(format!("{stem}_fixed.mp4"));
+        job.log(tr!(" Rebuilding the timeline (re-encoding, high quality)…"));
+        timeline_fix(ff, job, path, &out, 0.0, 1.0)?;
+        let left = timeline_issues(ff, &out);
+        if left.is_empty() {
+            job.log(tr!("    SUCCESS: {f}", f = out.display()));
+        } else {
+            job.log(tr!("    done, but some problems remain: {p}", p = left.join("; ")));
+        }
+        return Ok(Some(out));
+    }
     job.log(tr!(" 1) error-tolerant copy into MKV…"));
     if let Some(o) = remux_tolerant(ff, path, &dir) {
         job.log(tr!("    SUCCESS: {f}", f = o.display()));
+        if !timeline_issues(ff, &o).is_empty() {
+            let fixed = dir.join(format!("{stem}_fixed.mp4"));
+            job.log(tr!(" Rebuilding the timeline (re-encoding, high quality)…"));
+            if timeline_fix(ff, job, &o, &fixed, 0.0, 1.0).is_ok() {
+                job.log(tr!("    SUCCESS: {f}", f = fixed.display()));
+                return Ok(Some(fixed));
+            }
+        }
         return Ok(Some(o));
     }
     job.log(tr!("    failed."));
@@ -721,7 +898,7 @@ impl Tool for Recover {
     }
     fn description(&self) -> &'static str {
         tr!(
-            "Finds out whether a broken video can be saved (MP4 structure, zeroed data, test decode) and tries to recover it: tolerant copy or rebuilding the frames from the raw data. Originals are never modified."
+            "Finds out whether a broken video can be saved (MP4 structure, zeroed data, test decode, holes and jumps in the timeline) and repairs it: tolerant copy, rebuilt timeline for badly joined videos, or frames rebuilt from the raw data. Originals are never modified."
         )
     }
     fn busy(&self) -> bool {
@@ -884,5 +1061,36 @@ mod tests {
         let (frames, _) = try_decode(&ff, &out);
         println!("{} fotogrammi recuperati", frames);
         assert!(frames >= 140);
+    }
+
+    /// Videos joined by copying streams (old Python merge): intact pictures,
+    /// broken timeline. They must be detected and repaired.
+    #[test]
+    fn timeline_detect_and_fix() {
+        let Some((ff, d)) = media() else { return };
+        let dir = std::env::temp_dir().join("mt_timeline");
+        let _ = std::fs::create_dir_all(&dir);
+        let run = |a: &[&str]| {
+            let a: Vec<String> = a.iter().map(|x| x.to_string()).collect();
+            let (ok, _, e) = ff.exec(&a).unwrap();
+            assert!(ok, "{e}");
+        };
+        let j = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        run(&["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-f", "lavfi", "-i",
+            "sine=f=440:r=48000", "-t", "3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", &j("a.mp4")]);
+        run(&["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25", "-t", "3",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", &j("b.mp4")]);
+        std::fs::write(dir.join("l.txt"), "file a.mp4\nfile b.mp4\nfile a.mp4\n").unwrap();
+        run(&["-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", &j("l.txt"), "-c", "copy", &j("bad.mp4")]);
+        let job = Job::new(&egui::Context::default());
+        // a clean video is not flagged
+        assert_eq!(diagnose(&ff, &job, &d.join("clip.mp4")).unwrap().esito, Esito::Healthy);
+        let bad = dir.join("bad.mp4");
+        let diag = diagnose(&ff, &job, &bad).unwrap();
+        assert_eq!(diag.esito, Esito::Timeline);
+        let out = repair(&ff, &job, &bad, &diag, None, 30.0).unwrap().unwrap();
+        assert!(timeline_issues(&ff, &out).is_empty(), "{:?}", timeline_issues(&ff, &out));
+        let info = ff.probe(&out).unwrap();
+        assert!((info.duration - 9.0).abs() < 0.3, "{}", info.duration);
     }
 }

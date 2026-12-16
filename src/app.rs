@@ -166,7 +166,7 @@ impl MediaApp {
         ui.add_space(8.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, true])
-            .max_height(ui.available_height() - 150.0)
+            .max_height(ui.available_height() - 215.0)
             .show(ui, |ui| {
                 if Self::nav_button(
                     ui,
@@ -216,29 +216,30 @@ impl MediaApp {
             {
                 self.current = None;
             }
+            // same width for every row: zoom row, settings/about row, Ko-fi button
+            let w = ui.available_width();
+            let gap = ui.spacing().item_spacing.x;
+            let h = 32.0;
+            if crate::widgets::kofi_button(ui, w, 46.0).on_hover_text(KOFI_URL).clicked() {
+                let _ = open::that_detached(KOFI_URL);
+            }
             ui.horizontal(|ui| {
-                if ui.button(format!("⚙ {}", tr!("Settings"))).clicked() {
+                let half = (w - gap) / 2.0;
+                if ui.add_sized([half, h], egui::Button::new(format!("⚙ {}", tr!("Settings")))).clicked() {
                     self.show_settings = true;
                 }
-                if ui.button(format!("☕ {}", tr!("About"))).clicked() {
+                if ui.add_sized([half, h], egui::Button::new(format!("ℹ {}", tr!("About")))).clicked() {
                     self.show_about = true;
                 }
             });
             ui.horizontal(|ui| {
+                let third = (w - 2.0 * gap) / 3.0;
                 let z = ui.ctx().zoom_factor();
-                if ui
-                    .button("A−")
-                    .on_hover_text(tr!("Smaller text (Ctrl −)"))
-                    .clicked()
-                {
+                if ui.add_sized([third, h], egui::Button::new("A−")).on_hover_text(tr!("Smaller text (Ctrl −)")).clicked() {
                     ui.ctx().set_zoom_factor((z - 0.1).max(0.6));
                 }
-                ui.label(format!("{:.0}%", z * 100.0));
-                if ui
-                    .button("A+")
-                    .on_hover_text(tr!("Larger text (Ctrl +)"))
-                    .clicked()
-                {
+                ui.add_sized([third, h], egui::Label::new(format!("{:.0}%", z * 100.0))).on_hover_text(tr!("Text size"));
+                if ui.add_sized([third, h], egui::Button::new("A+")).on_hover_text(tr!("Larger text (Ctrl +)")).clicked() {
                     ui.ctx().set_zoom_factor((z + 0.1).min(2.5));
                 }
             });
@@ -315,20 +316,23 @@ impl MediaApp {
 
     fn about_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_about;
-        egui::Window::new(tr!("About")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.label(egui::RichText::new("▶ Media Toolbox").size(24.0).strong().color(theme::accent_text()));
-            ui.label(format!("{} {}  ·  {} {AUTHOR}", tr!("Version"), env!("CARGO_PKG_VERSION"), tr!("by")));
-            ui.add_space(6.0);
-            theme::hint(ui, tr!("Free video, audio and file tools for Windows. If you find it useful, you can support its development with a coffee."));
-            ui.add_space(8.0);
-            let b = egui::Button::new(egui::RichText::new(format!("☕  {}", tr!("Support me on Ko-fi"))).size(17.0).strong().color(egui::Color32::WHITE))
-                .fill(egui::Color32::from_rgb(0xff, 0x5e, 0x5b))
-                .min_size(egui::vec2(260.0, 42.0));
-            if ui.add(b).on_hover_text(KOFI_URL).clicked() {
-                let _ = open::that_detached(KOFI_URL);
-            }
-            ui.add_space(8.0);
-            theme::hint(ui, tr!("Uses FFmpeg (ffmpeg.org), installed separately. Colorization model: Zhang, Isola, Efros, “Colorful Image Colorization”, ECCV 2016."));
+        egui::Window::new(tr!("About")).open(&mut open).collapsible(false).resizable(false).default_width(460.0).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.vertical_centered(|ui| {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("▶ Media Toolbox").size(26.0).strong().color(theme::accent_text()));
+                ui.label(format!("{} {}  ·  {} {AUTHOR}", tr!("Version"), env!("CARGO_PKG_VERSION"), tr!("by")));
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(egui::RichText::new(tr!("Free video, audio and file tools for Windows. If you find it useful, you can support its development with a coffee.")).color(theme::subtext())).wrap().halign(egui::Align::Center));
+                ui.add_space(10.0);
+                if crate::widgets::kofi_button(ui, 300.0, 50.0).on_hover_text(KOFI_URL).clicked() {
+                    let _ = open::that_detached(KOFI_URL);
+                }
+                ui.hyperlink_to(KOFI_URL, KOFI_URL);
+                ui.add_space(10.0);
+                ui.add(egui::Label::new(egui::RichText::new(tr!("Uses FFmpeg (ffmpeg.org), installed separately. Colorization model: Zhang, Isola, Efros, “Colorful Image Colorization”, ECCV 2016.")).size(13.5).color(theme::subtext())).wrap().halign(egui::Align::Center));
+                ui.add_space(4.0);
+            });
         });
         self.show_about = open;
     }
@@ -379,6 +383,12 @@ impl MediaApp {
                         &self.deps.model,
                         tr!("only for “Colorize”"),
                     );
+                    row(
+                        ui,
+                        "ExifTool",
+                        &self.deps.exiftool,
+                        tr!("optional: advanced metadata editor in “File dates & metadata”"),
+                    );
                 });
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -387,6 +397,11 @@ impl MediaApp {
                         let _ = proc::open_in_console("winget install -e --id Gyan.FFmpeg --accept-source-agreements --accept-package-agreements");
                     }
                     ui.hyperlink_to(tr!("or download it manually"), "https://www.gyan.dev/ffmpeg/builds/");
+                }
+                if self.deps.exiftool.is_none() {
+                    if ui.button(format!("⬇ {}", tr!("Install ExifTool (winget)"))).on_hover_text(tr!("Opens a console window and runs: winget install OliverBetz.ExifTool")).clicked() {
+                        let _ = proc::open_in_console(crate::modules::metadata::WINGET_CMD);
+                    }
                 }
                 if ui.button(format!("📂 {}", tr!("Choose model file (.onnx)…"))).clicked() {
                     if let Some(p) = crate::widgets::pick_file(tr!("Colorization model"), "ONNX", &["onnx"]) {

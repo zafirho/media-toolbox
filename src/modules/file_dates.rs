@@ -130,6 +130,12 @@ fn date_of(p: &Path) -> Option<[u32; 6]> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Dates,
+    Meta,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Src {
     Fixed,
     Media,
@@ -144,6 +150,8 @@ pub struct FileDates {
     src: Src,
     step: u32,
     job: Job,
+    tab: Tab,
+    meta: super::metadata::MetaEditor,
 }
 
 impl FileDates {
@@ -158,6 +166,8 @@ impl FileDates {
             src: Src::Fixed,
             step: 0,
             job: Job::new(ctx),
+            tab: if std::env::var("MT_TAB").as_deref() == Ok("meta") { Tab::Meta } else { Tab::Dates },
+            meta: super::metadata::MetaEditor::new(ctx),
         }
     }
 
@@ -196,7 +206,7 @@ impl Tool for FileDates {
         "file_dates"
     }
     fn name(&self) -> &'static str {
-        tr!("Set file dates")
+        tr!("File dates & metadata")
     }
     fn icon(&self) -> &'static str {
         "📅"
@@ -206,20 +216,50 @@ impl Tool for FileDates {
     }
     fn description(&self) -> &'static str {
         tr!(
-            "Changes the created, modified and last-accessed dates shown by Windows, on one or many files: a date you choose, or the recording date read from the video metadata."
+            "Changes the created, modified and last-accessed dates shown by Windows, on one or many files (a date you choose, or the recording date read from the video), and edits every metadata field of photos, videos and other files."
         )
     }
     fn needs(&self) -> &'static [Need] {
         &[]
     }
     fn busy(&self) -> bool {
-        self.job.is_running()
+        self.job.is_running() || self.meta.busy()
     }
     fn on_drop(&mut self, paths: Vec<PathBuf>) {
         self.list.add(paths);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _env: &Env) {
+    fn ui(&mut self, ui: &mut egui::Ui, env: &Env) {
+        ui.horizontal(|ui| {
+            for (t, n) in [
+                (Tab::Dates, format!("📅 {}", tr!("Windows dates"))),
+                (Tab::Meta, format!("🏷 {}", tr!("Metadata (advanced)"))),
+            ] {
+                let sel = self.tab == t;
+                let txt = egui::RichText::new(n).size(16.0);
+                let txt = if sel { txt.color(egui::Color32::WHITE).strong() } else { txt };
+                if ui
+                    .add(egui::Button::selectable(sel, txt).min_size(egui::vec2(160.0, 34.0)))
+                    .clicked()
+                {
+                    self.tab = t;
+                }
+            }
+        });
+        ui.add_space(8.0);
+        if self.tab == Tab::Meta {
+            let busy = self.meta.busy();
+            theme::group(ui, tr!("Files"), |ui| {
+                self.list.toolbar(ui, !busy);
+                self.list.list(ui, widgets::list_height(ui, 0.12, 90.0), |_, _, _| {});
+            });
+            ui.add_space(8.0);
+            let cur = self.list.current().cloned();
+            theme::group(ui, tr!("Metadata of the selected file"), |ui| {
+                self.meta.ui(ui, env.deps.exiftool.as_deref(), cur.as_deref(), &self.list.files);
+            });
+            return;
+        }
         let running = self.job.is_running();
         let cur = self.list.current().cloned();
         let fixed_err = self.fixed_ts().err().map(|e| e.to_string());
@@ -335,6 +375,11 @@ impl Tool for FileDates {
     }
 
     fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
+        if self.tab == Tab::Meta {
+            let cur = self.list.current().cloned();
+            self.meta.footer(ui, env.deps.exiftool.as_deref(), cur.as_deref(), &self.list.files);
+            return;
+        }
         let running = self.job.is_running();
         let fixed = self.fixed_ts();
         ui.horizontal(|ui| {

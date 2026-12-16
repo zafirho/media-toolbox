@@ -11,6 +11,8 @@ DEPENDENCIES
     On the "Home & dependencies" page there is an "Install ffmpeg (winget)" button.
     Or download "ffmpeg-release-essentials.zip" from https://www.gyan.dev/ffmpeg/builds/
     and copy ffmpeg.exe and ffprobe.exe next to MediaToolbox.exe (or into an "ffmpeg\bin" folder).
+  - ExifTool (optional, only for the advanced metadata editor in "File dates & metadata").
+    Button "Install ExifTool (winget)" on the Home page, or https://exiftool.org
   - VB-Audio Virtual Cable (only for "Virtual microphone"): https://vb-audio.com/Cable/
   - Colorization model (only for "Colorize"): already in models\colorization_eccv16.onnx.
 

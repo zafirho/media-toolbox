@@ -98,8 +98,11 @@ mod tests {
                 }
                 let src = std::fs::read_to_string(&p).unwrap();
                 let mut rest = src.as_str();
-                while let Some(i) = rest.find("tr!(\"") {
-                    rest = &rest[i + 5..];
+                while let Some(i) = rest.find("tr!(") {
+                    rest = rest[i + 4..].trim_start();
+                    // also `tr!(\n    "…"` (rustfmt splits long calls)
+                    let Some(r) = rest.strip_prefix('"') else { continue };
+                    rest = r;
                     // literal up to the closing quote (handles \" escapes)
                     let mut end = 0;
                     let b = rest.as_bytes();

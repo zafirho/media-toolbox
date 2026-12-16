@@ -261,6 +261,14 @@ impl Ff {
     }
 
     /// Fotogramma grezzo in un formato pixel fisso (gray, yuv420p, rgb24...).
+    /// Size of the frames ffmpeg decodes (rotation already applied) and a
+    /// filter that forces exactly that size, so raw readers never get frames
+    /// of a different shape (rotated phone videos, odd streams…).
+    pub fn raw_size(info: &MediaInfo) -> (usize, usize, String) {
+        let (w, h) = (info.disp_width.max(2) as usize, info.disp_height.max(2) as usize);
+        (w, h, format!("scale={w}:{h}:flags=bicubic,setsar=1"))
+    }
+
     pub fn grab_raw(&self, path: &Path, t: f64, vf: &str, pix_fmt: &str) -> Result<Vec<u8>> {
         let mut args = vec![
             s("-v"),

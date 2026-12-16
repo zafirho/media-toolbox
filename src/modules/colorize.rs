@@ -357,19 +357,19 @@ impl Tool for Colorize {
             theme::group(ui, tr!("Options"), |ui| {
                 egui::Grid::new("cz").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
                     ui.label(tr!("Run the model every N frames")).on_hover_text(tr!("Lower = more precise colours on movement, but slower"));
-                    ui.add(egui::Slider::new(&mut o.every, 1..=12));
+                    widgets::slider(ui, &mut o.every, 1..=12, 1.0, None, "");
                     ui.end_row();
                     ui.label(tr!("Smoothing over time")).on_hover_text(tr!("0 = none; higher = steadier colours"));
-                    ui.add(egui::Slider::new(&mut o.smooth, 0.0..=0.95));
+                    widgets::slider(ui, &mut o.smooth, 0.0..=0.95, 0.05, Some(2), "");
                     ui.end_row();
                     ui.label(tr!("Colour intensity"));
-                    ui.add(egui::Slider::new(&mut o.sat, 0.0..=2.0));
+                    widgets::slider(ui, &mut o.sat, 0.0..=2.0, 0.05, Some(2), "");
                     ui.end_row();
                     ui.label(tr!("Scene change sensitivity")).on_hover_text(tr!("Colours restart from scratch at every scene change"));
-                    ui.add(egui::Slider::new(&mut o.cut, 5.0..=80.0));
+                    widgets::slider(ui, &mut o.cut, 5.0..=80.0, 1.0, Some(0), "");
                     ui.end_row();
                     ui.label(tr!("Length of each saved block")).on_hover_text(tr!("If the job stops, it resumes from the last completed block"));
-                    ui.add(egui::Slider::new(&mut o.block_min, 1.0..=20.0).suffix(" min"));
+                    widgets::slider(ui, &mut o.block_min, 1.0..=20.0, 1.0, Some(0), " min");
                     ui.end_row();
                     ui.label(tr!("Quality (CRF) / speed"));
                     ui.horizontal_wrapped(|ui| {
@@ -427,7 +427,8 @@ impl Tool for Colorize {
 
 fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String> {
     let info = ff.probe(video)?;
-    let (w, h, fps) = (info.width as usize, info.height as usize, info.fps);
+    let (w, h, fit) = crate::core::ffmpeg::Ff::raw_size(&info);
+    let fps = info.fps;
     let trial = o.len > 0.0;
     let suff = if trial {
         format!("_test_{}s", o.from as u64)
@@ -496,7 +497,7 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
         s("-map"),
         s("0:v:0"),
         s("-vf"),
-        s("format=gray"),
+        format!("{fit},format=gray"),
         s("-f"),
         s("rawvideo"),
         s("-pix_fmt"),

@@ -59,10 +59,35 @@ enum Vol {
 
 // ─── Background workers: probe and previews ─────────────────────────
 
+/// How a picture that does not have the shape of the output frame is placed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Frame {
+    /// whole picture, black bars
+    Fit,
+    /// whole picture, blurred enlarged copy behind it instead of black bars
+    Blur,
+    /// fills the whole frame, edges cut off
+    Fill,
+}
+
+/// Output frame settings.
+#[derive(Clone, Copy, PartialEq)]
+struct Layout {
+    orient: Orient,
+    /// index in RESOLUTIONS (0 = automatic)
+    res: usize,
+    photo: Frame,
+    video: Frame,
+}
+
+/// Short side of the output frame (0 = automatic).
+const RESOLUTIONS: [u32; 5] = [0, 720, 1080, 1440, 2160];
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     path: PathBuf,
     rot: u8,
+    frame: Frame,
     tw: u32,
     th: u32,
     w: u32,
@@ -114,7 +139,7 @@ impl Workers {
                         Req::Thumb { key, t } => {
                             let vf = format!(
                                 "{},scale={}:-2:flags=bicubic",
-                                fit_chain(key.rot, key.tw, key.th),
+                                fit_chain(key.rot, key.tw, key.th, key.frame),
                                 key.w
                             );
                             let mut args = vec![];
@@ -148,11 +173,27 @@ impl Workers {
     }
 }
 
-/// Rotation + fit into the output frame with black bars (same chain as the render).
-fn fit_chain(rot: u8, tw: u32, th: u32) -> String {
-    let fit = format!(
-        "scale={tw}:{th}:force_original_aspect_ratio=decrease:out_range=tv,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
-    );
+/// Rotation + placement in the output frame (the same chain is used for previews and render).
+fn fit_chain(rot: u8, tw: u32, th: u32, frame: Frame) -> String {
+    let fit = match frame {
+        Frame::Fit => format!(
+            "scale={tw}:{th}:force_original_aspect_ratio=decrease:out_range=tv,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+        ),
+        Frame::Fill => format!(
+            "scale={tw}:{th}:force_original_aspect_ratio=increase:out_range=tv,crop={tw}:{th},setsar=1"
+        ),
+        Frame::Blur => {
+            // background blurred at 1/8 size (fast), then enlarged; picture whole on top
+            let bw = ((tw / 8).max(64) / 2) * 2;
+            let bh = ((th / 8).max(64) / 2) * 2;
+            format!(
+                "split[mt_a][mt_b];\
+                 [mt_a]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},boxblur=10:2,eq=brightness=-0.07:saturation=0.85,scale={tw}:{th}:out_range=tv[mt_bg];\
+                 [mt_b]scale={tw}:{th}:force_original_aspect_ratio=decrease:out_range=tv[mt_fg];\
+                 [mt_bg][mt_fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
+            )
+        }
+    };
     match rot_filter(rot) {
         "" => fit,
         r => format!("{r},{fit}"),
@@ -168,7 +209,7 @@ pub struct Merge {
     focus: Option<u64>,
     anchor: Option<usize>,
     dragging: Option<Vec<u64>>,
-    orient: Orient,
+    layout: Layout,
     vol: Vol,
     out: Option<PathBuf>,
     job: Job,
@@ -187,7 +228,7 @@ impl Merge {
             focus: None,
             anchor: None,
             dragging: None,
-            orient: Orient::Auto,
+            layout: Layout { orient: Orient::Auto, res: 0, photo: Frame::Blur, video: Frame::Fit },
             vol: Vol::Off,
             out: None,
             job: Job::new(ctx),
@@ -241,6 +282,10 @@ impl Merge {
         }
     }
 
+    fn frame_of(&self, it: &Item) -> Frame {
+        if it.image { self.layout.photo } else { self.layout.video }
+    }
+
     fn canvas(&self) -> (u32, u32) {
         let dims: Vec<(u32, u32)> = self
             .items
@@ -255,7 +300,7 @@ impl Merge {
                 (w > 0 && h > 0).then_some((w, h))
             })
             .collect();
-        target_resolution(&dims, self.orient)
+        target_resolution(&dims, &self.layout, self.items.iter().any(|i| i.image))
     }
 
     /// Picks up worker results, starts missing probes / thumbnails.
@@ -312,6 +357,7 @@ impl Merge {
                 let key = Key {
                     path: it.path.clone(),
                     rot: it.rot,
+                    frame: self.frame_of(it),
                     tw,
                     th,
                     w,
@@ -414,7 +460,7 @@ impl Merge {
                     // row contents (registered after the background: buttons stay clickable)
                     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 5.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
                     cui.label(egui::RichText::new("⠿").size(22.0).color(p.subtext)).on_hover_text(tr!("Drag to reorder"));
-                    let key = Key { path: it.path.clone(), rot: it.rot, tw, th, w: THUMB_W };
+                    let key = Key { path: it.path.clone(), rot: it.rot, frame: self.frame_of(&it), tw, th, w: THUMB_W };
                     let th_h = 63.0;
                     let th_w = th_h * tw as f32 / th as f32;
                     match self.tex.get(&key).and_then(|t| t.as_ref()) {
@@ -539,6 +585,7 @@ impl Merge {
             let key = Key {
                 path: it.path.clone(),
                 rot: it.rot,
+                frame: self.frame_of(&it),
                 tw,
                 th,
                 w: big_w,
@@ -624,6 +671,16 @@ impl Merge {
                 });
             }
         });
+    }
+}
+
+fn res_label(i: usize) -> String {
+    match RESOLUTIONS[i] {
+        0 => tr!("Automatic").to_string(),
+        720 => "720p (HD)".into(),
+        1080 => "1080p (Full HD)".into(),
+        1440 => "1440p (2K)".into(),
+        _ => "2160p (4K)".into(),
     }
 }
 
@@ -736,13 +793,34 @@ impl Tool for Merge {
             ui.add_space(8.0);
             theme::group(ui, tr!("Output"), |ui| {
                 egui::Grid::new("merge_opts").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                    let l = &mut self.layout;
                     ui.label(tr!("Shape"));
                     ui.horizontal_wrapped(|ui| {
-                        ui.radio_value(&mut self.orient, Orient::Auto, tr!("Automatic")).on_hover_text(tr!("Landscape if at least one video is landscape, otherwise portrait"));
-                        ui.radio_value(&mut self.orient, Orient::Land, tr!("Landscape"));
-                        ui.radio_value(&mut self.orient, Orient::Port, tr!("Portrait"));
+                        ui.radio_value(&mut l.orient, Orient::Auto, tr!("Automatic")).on_hover_text(tr!("Landscape if at least one video is landscape, otherwise portrait"));
+                        ui.radio_value(&mut l.orient, Orient::Land, tr!("Landscape"));
+                        ui.radio_value(&mut l.orient, Orient::Port, tr!("Portrait"));
                     });
                     ui.end_row();
+                    ui.label(tr!("Resolution"));
+                    ui.horizontal_wrapped(|ui| {
+                        egui::ComboBox::from_id_salt("mg_res").selected_text(res_label(l.res)).show_ui(ui, |ui| {
+                            for i in 0..RESOLUTIONS.len() {
+                                ui.selectable_value(&mut l.res, i, res_label(i));
+                            }
+                        });
+                        theme::hint(ui, tr!("Automatic = like the largest video, but at least 1080p when there are photos, so they stay sharp"));
+                    });
+                    ui.end_row();
+                    for (label, v, tip) in [(tr!("Photos"), &mut l.photo, tr!("How photos that do not have the shape of the video are placed")),
+                                            (tr!("Videos"), &mut l.video, tr!("How videos with a different shape (e.g. vertical in a landscape video) are placed"))] {
+                        ui.label(label).on_hover_text(tip);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.radio_value(v, Frame::Blur, tr!("Blurred background")).on_hover_text(tr!("Whole picture, as large as possible; a blurred copy fills the empty sides instead of black bars"));
+                            ui.radio_value(v, Frame::Fit, tr!("Black bars")).on_hover_text(tr!("Whole picture, as large as possible; empty sides are black"));
+                            ui.radio_value(v, Frame::Fill, tr!("Fill the frame")).on_hover_text(tr!("No bars: the picture fills everything and the parts that stick out are cut off"));
+                        });
+                        ui.end_row();
+                    }
                     ui.label(tr!("Audio volume"));
                     ui.horizontal_wrapped(|ui| {
                         ui.radio_value(&mut self.vol, Vol::Off, tr!("Original (recommended)"));
@@ -757,55 +835,41 @@ impl Tool for Merge {
 
     fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
         let running = self.job.is_running();
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(!running, |ui| {
-                if ui.button(format!("💾 {}", tr!("Save as…"))).clicked() {
-                    if let Some(p) =
-                        widgets::save_file(tr!("Save as"), "merged.mp4", "MP4", &["mp4"])
-                    {
-                        self.out = Some(p);
-                    }
-                }
-            });
-            let t = self
-                .out
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| tr!("choose where to save the video").to_string());
-            ui.add(
-                egui::Label::new(egui::RichText::new(t).color(if self.out.is_some() {
-                    theme::text()
-                } else {
-                    theme::subtext()
-                }))
-                .truncate(),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let reason = if self.items.len() < 2 {
-                    tr!("Add at least 2 items")
-                } else if self.out.is_none() {
-                    tr!("Choose the output file first (Save as…)")
-                } else if env.deps.ff().is_none() {
-                    tr!("ffmpeg is missing")
-                } else if self
-                    .items
-                    .iter()
-                    .any(|i| !i.image && !self.infos.contains_key(&i.path))
-                {
-                    tr!("Still reading the files…")
-                } else {
-                    ""
-                };
-                if theme::primary(
-                    ui,
-                    &format!("▶  {}", tr!("Merge")),
-                    !running && reason.is_empty(),
-                    reason,
-                ) {
-                    self.start(env);
-                }
-            });
-        });
+        let reason = if self.items.len() < 2 {
+            tr!("Add at least 2 items")
+        } else if self.out.is_none() {
+            tr!("Choose the output file first (Save as…)")
+        } else if env.deps.ff().is_none() {
+            tr!("ffmpeg is missing")
+        } else if self.items.iter().any(|i| !i.image && !self.infos.contains_key(&i.path)) {
+            tr!("Still reading the files…")
+        } else {
+            ""
+        };
+        let mut clicked = false;
+        let out = &mut self.out;
+        widgets::footer_bar(
+            ui,
+            200.0,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!running, |ui| {
+                        if ui.button(format!("💾 {}", tr!("Save as…"))).clicked() {
+                            if let Some(p) = widgets::save_file(tr!("Save as"), "merged.mp4", "MP4", &["mp4"]) {
+                                *out = Some(p);
+                            }
+                        }
+                    });
+                    let t = out.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| tr!("choose where to save the video").to_string());
+                    let col = if out.is_some() { theme::text() } else { theme::subtext() };
+                    ui.add(egui::Label::new(egui::RichText::new(t).color(col)).truncate());
+                });
+            },
+            |ui| clicked = theme::primary(ui, &format!("▶  {}", tr!("Merge")), !running && reason.is_empty(), reason),
+        );
+        if clicked {
+            self.start(env);
+        }
         self.job.ui(ui);
     }
 }
@@ -952,28 +1016,32 @@ fn pick_audio_track(ff: &Ff, path: &Path, n: usize) -> usize {
 
 // ─── Render ─────────────────────────────────────────────────────────
 
-fn target_resolution(dims: &[(u32, u32)], orient: Orient) -> (u32, u32) {
-    if dims.is_empty() {
-        return if orient == Orient::Port {
-            (1080, 1920)
-        } else {
-            (1920, 1080)
-        };
-    }
-    let landscape = match orient {
+fn even(v: f64) -> u32 {
+    ((v / 2.0).round() as u32).max(1) * 2
+}
+
+/// Output frame. Automatic: the largest video; with photos at least 1080 on the short side,
+/// so photos are not shrunk to the size of a small video.
+fn target_resolution(dims: &[(u32, u32)], layout: &Layout, has_photos: bool) -> (u32, u32) {
+    let landscape = match layout.orient {
         Orient::Land => true,
         Orient::Port => false,
-        Orient::Auto => dims.iter().any(|(w, h)| w >= h),
+        Orient::Auto => dims.is_empty() || dims.iter().any(|(w, h)| w >= h),
     };
+    // long and short side of the reference shape
     let (l, sh) = dims
         .iter()
         .map(|&(w, h)| (w.max(h), w.min(h)))
         .max_by_key(|(a, b)| a * b)
-        .unwrap();
-    let (mut tw, mut th) = if landscape { (l, sh) } else { (sh, l) };
-    tw += tw % 2;
-    th += th % 2;
-    (tw, th)
+        .unwrap_or((1920, 1080));
+    let ratio = l as f64 / sh.max(1) as f64;
+    let short = match RESOLUTIONS[layout.res.min(RESOLUTIONS.len() - 1)] {
+        0 if has_photos || dims.is_empty() => sh.max(1080),
+        0 => sh,
+        n => n,
+    };
+    let (long, short) = (even(short as f64 * ratio), even(short as f64));
+    if landscape { (long, short) } else { (short, long) }
 }
 
 impl Merge {
@@ -982,9 +1050,9 @@ impl Merge {
         let Some(out) = self.out.clone() else { return };
         let items = self.items.clone();
         let infos = self.infos.clone();
-        let (orient, vol) = (self.orient, self.vol);
+        let (layout, vol) = (self.layout, self.vol);
         self.job.start(tr!("Merging…"), move |job| {
-            run_merge(&ff, job, &items, &infos, orient, vol, &out)
+            run_merge(&ff, job, &items, &infos, layout, vol, &out)
         });
     }
 }
@@ -994,7 +1062,7 @@ fn run_merge(
     job: &Job,
     items: &[Item],
     infos: &HashMap<PathBuf, Option<MediaInfo>>,
-    orient: Orient,
+    layout: Layout,
     vol: Vol,
     out: &Path,
 ) -> Result<String> {
@@ -1030,7 +1098,7 @@ fn run_merge(
             })
         })
         .collect();
-    let (tw, th) = target_resolution(&dims, orient);
+    let (tw, th) = target_resolution(&dims, &layout, items.iter().any(|i| i.image));
     let raw_fps = info_of.iter().flatten().map(|i| i.fps).fold(0.0, f64::max);
     let mut fps = if raw_fps > 0.0 { raw_fps } else { 30.0 };
     for c in [60.0, 50.0, 30.0, 25.0, 24.0] {
@@ -1116,7 +1184,7 @@ fn run_merge(
         // constant frame rate, same range/colours, last frame held if the video track is short
         let vf = format!(
             "{},fps={fps},tpad=stop_mode=clone:stop_duration=5,format=yuv420p",
-            fit_chain(it.rot, tw, th)
+            fit_chain(it.rot, tw, th, if it.image { layout.photo } else { layout.video })
         );
         let mut a: Vec<String>;
         if it.image {
@@ -1350,15 +1418,30 @@ mod tests {
             &job,
             &items,
             &HashMap::new(),
-            Orient::Auto,
+            Layout { orient: Orient::Auto, res: 0, photo: Frame::Blur, video: Frame::Fit },
             Vol::Strong,
             &out,
         )
         .unwrap();
         println!("{r}");
         let i = ff.probe(&out).unwrap();
-        assert_eq!((i.width, i.height), (640, 360));
+        // with photos the automatic frame is at least 1080p (same 16:9 shape as the largest video)
+        assert_eq!((i.width, i.height), (1920, 1080));
         assert!((i.duration - 12.5).abs() < 0.1, "duration {}", i.duration);
         assert_eq!(i.audio_streams, 1);
+        // the joined video has a clean timeline (what "Repair" checks)
+        let issues = crate::modules::recover::timeline_issues(&ff, &out);
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn resolution_rules() {
+        let l = |res| Layout { orient: Orient::Auto, res, photo: Frame::Blur, video: Frame::Fit };
+        assert_eq!(target_resolution(&[(640, 360)], &l(0), false), (640, 360));
+        assert_eq!(target_resolution(&[(640, 360)], &l(0), true), (1920, 1080));
+        assert_eq!(target_resolution(&[(1080, 1920)], &l(0), true), (1080, 1920));
+        assert_eq!(target_resolution(&[], &l(0), true), (1920, 1080));
+        assert_eq!(target_resolution(&[(1920, 1080)], &l(1), false), (1280, 720));
+        assert_eq!(target_resolution(&[(1920, 1080)], &l(4), false), (3840, 2160));
     }
 }

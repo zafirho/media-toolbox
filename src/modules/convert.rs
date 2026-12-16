@@ -350,48 +350,40 @@ impl Tool for Convert {
 
     fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
         let running = self.job.is_running();
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!running, |ui| {
-                folder_row(
-                    ui,
-                    tr!("Save to:"),
-                    &mut self.o.out_dir,
-                    tr!("same folder as each original"),
-                );
-            });
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!running, |ui| {
-                ui.label(tr!("Name suffix:"));
-                ui.add(egui::TextEdit::singleline(&mut self.o.suffix).desired_width(140.0));
-                ui.checkbox(&mut self.o.skip_existing, tr!("Skip if it already exists"));
-                ui.checkbox(
-                    &mut self.o.trash_originals,
-                    tr!("Move originals to the Recycle Bin when done"),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let reason = if self.list.files.is_empty() {
-                    tr!("Add at least one video")
-                } else if env.deps.ff().is_none() {
-                    tr!("ffmpeg is missing")
-                } else {
-                    ""
-                };
-                if theme::primary(
-                    ui,
-                    &format!("⚙  {}", tr!("Start")),
-                    !running && reason.is_empty(),
-                    reason,
-                ) {
-                    if self.o.trash_originals {
-                        self.confirm_trash = true;
-                    } else {
-                        self.start(env);
-                    }
-                }
-            });
-        });
+        let reason = if self.list.files.is_empty() {
+            tr!("Add at least one video")
+        } else if env.deps.ff().is_none() {
+            tr!("ffmpeg is missing")
+        } else {
+            ""
+        };
+        let mut clicked = false;
+        let o = &mut self.o;
+        widgets::footer_bar(
+            ui,
+            200.0,
+            |ui| {
+                ui.add_enabled_ui(!running, |ui| {
+                    folder_row(ui, tr!("Save to:"), &mut o.out_dir, tr!("same folder as each original"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr!("Name suffix:"));
+                        ui.add(egui::TextEdit::singleline(&mut o.suffix).desired_width(140.0));
+                        ui.checkbox(&mut o.skip_existing, tr!("Skip if it already exists"));
+                        ui.checkbox(&mut o.trash_originals, tr!("Move originals to the Recycle Bin when done"));
+                    });
+                });
+            },
+            |ui| {
+                clicked = theme::primary(ui, &format!("⚙  {}", tr!("Start")), !running && reason.is_empty(), reason);
+            },
+        );
+        if clicked {
+            if self.o.trash_originals {
+                self.confirm_trash = true;
+            } else {
+                self.start(env);
+            }
+        }
         if self.confirm_trash {
             egui::Window::new(tr!("Confirm")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(env.ctx, |ui| {
                 ui.label(tr!("The originals converted successfully will be moved to the Recycle Bin. Continue?"));
