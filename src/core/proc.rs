@@ -25,7 +25,9 @@ pub fn run_capture(program: &Path, args: &[String]) -> anyhow::Result<(bool, Vec
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| anyhow::anyhow!("Impossibile avviare {}: {e}", program.display()))?;
+        .map_err(|e| {
+            anyhow::anyhow!("{} {}: {e}", crate::tr!("Cannot start"), program.display())
+        })?;
     Ok((
         out.status.success(),
         out.stdout,
@@ -68,7 +70,7 @@ pub fn open_in_console(cmdline: &str) -> anyhow::Result<()> {
     #[cfg(not(windows))]
     {
         let _ = cmdline;
-        anyhow::bail!("Disponibile solo su Windows")
+        anyhow::bail!("Windows only")
     }
 }
 

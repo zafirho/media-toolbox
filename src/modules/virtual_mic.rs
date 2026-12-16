@@ -1,6 +1,5 @@
-//! Microfono virtuale: riproduce un file audio su un dispositivo di uscita (tipicamente
-//! «CABLE Input» di VB-Audio), cosi' le app che usano «CABLE Output» come microfono lo sentono.
-//! Porting di virtual_mic_player.py con cpal (WASAPI su Windows).
+//! Virtual microphone: plays an audio file into an output device (usually VB-Audio “CABLE Input”),
+//! so apps that use “CABLE Output” as their microphone hear it. Uses cpal (WASAPI on Windows).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -11,6 +10,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::core::ffmpeg::{AUDIO_EXTS, Ff, VIDEO_EXTS, has_ext, p, s};
 use crate::theme;
+use crate::tr;
 use crate::widgets;
 
 use super::{Category, Env, Tool};
@@ -61,7 +61,8 @@ fn decode(ff: &Ff, path: &std::path::Path, rate: u32, ch: usize) -> Result<Track
     let (ok, out, err) = ff.exec(&args)?;
     if !ok || out.is_empty() {
         bail!(
-            "Impossibile decodificare l'audio: {}",
+            "{}: {}",
+            tr!("Cannot decode the audio"),
             crate::core::proc::tail(&err, 3)
         );
     }
@@ -157,7 +158,7 @@ fn open_output(
     main: bool,
     idx: usize,
 ) -> Result<Output> {
-    let dev = find_device(name).ok_or_else(|| anyhow!("Dispositivo «{name}» non trovato"))?;
+    let dev = find_device(name).ok_or_else(|| anyhow!("{} «{name}»", tr!("Device not found:")))?;
     let sup = dev.default_output_config()?;
     let cfg = cpal::StreamConfig {
         channels: track.channels as u16,
@@ -178,7 +179,7 @@ fn open_output(
         cpal::SampleFormat::U16 => {
             build_stream::<u16>(&dev, cfg, track.clone(), sh, pos.clone(), main, idx)?
         }
-        f => bail!("Formato campioni non supportato: {f:?}"),
+        f => bail!("Unsupported sample format: {f:?}"),
     };
     st.play()?;
     Ok(Output {
@@ -190,7 +191,7 @@ fn open_output(
 
 /// Configurazione nativa del dispositivo (frequenza, canali).
 fn device_format(name: &str) -> Result<(u32, usize)> {
-    let dev = find_device(name).ok_or_else(|| anyhow!("Dispositivo «{name}» non trovato"))?;
+    let dev = find_device(name).ok_or_else(|| anyhow!("{} «{name}»", tr!("Device not found:")))?;
     let c = dev.default_output_config()?;
     Ok((c.sample_rate(), c.channels() as usize))
 }
@@ -310,12 +311,51 @@ impl VirtualMic {
     }
 }
 
+impl VirtualMic {
+    /// Picks up the decoded track and starts the outputs.
+    fn poll_loading(&mut self, ui: &egui::Ui) {
+        let Some(slot) = self.loading.clone() else {
+            return;
+        };
+        let taken = slot.lock().unwrap().take();
+        let Some(r) = taken else {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        };
+        self.loading = None;
+        match r {
+            Ok((main, mon)) => {
+                self.duration = main.data.len() as f64 / main.channels as f64 / main.rate as f64;
+                self.shared.ended.store(false, Ordering::SeqCst);
+                self.shared.playing.store(true, Ordering::SeqCst);
+                let mut outs = Vec::new();
+                match open_output(&self.device, main, self.shared.clone(), true, 0) {
+                    Ok(o) => outs.push(o),
+                    Err(e) => self.error = Some(format!("{e:#}")),
+                }
+                if let (Some(m), true) = (mon, self.error.is_none()) {
+                    match open_output(&self.monitor_dev, m, self.shared.clone(), false, 1) {
+                        Ok(o) => outs.push(o),
+                        Err(e) => self.error = Some(format!("{}: {e:#}", tr!("Monitor"))),
+                    }
+                }
+                self.outputs = outs;
+                if self.outputs.is_empty() {
+                    self.shared.playing.store(false, Ordering::SeqCst);
+                }
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+}
+
 impl Tool for VirtualMic {
     fn id(&self) -> &'static str {
         "virtual_mic"
     }
     fn name(&self) -> &'static str {
-        "Microfono virtuale"
+        tr!("Virtual microphone")
     }
     fn icon(&self) -> &'static str {
         "🎙"
@@ -324,7 +364,9 @@ impl Tool for VirtualMic {
         Category::Audio
     }
     fn description(&self) -> &'static str {
-        "Riproduce un file audio dentro un microfono virtuale (VB-Audio CABLE): nelle app (Discord, Teams, Zoom…) scegli «CABLE Output» come microfono."
+        tr!(
+            "Plays an audio file into a virtual microphone (VB-Audio CABLE): in your apps (Discord, Teams, Zoom…) choose “CABLE Output” as the microphone."
+        )
     }
     fn busy(&self) -> bool {
         self.shared.playing.load(Ordering::Relaxed)
@@ -334,112 +376,107 @@ impl Tool for VirtualMic {
             .into_iter()
             .find(|p| has_ext(p, AUDIO_EXTS) || has_ext(p, VIDEO_EXTS))
         {
+            self.stop();
             self.file = Some(p);
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, env: &Env) {
+    fn ui(&mut self, ui: &mut egui::Ui, _env: &Env) {
         if !self.scanned {
             self.scan();
         }
-        // caricamento completato -> avvio
-        if let Some(slot) = self.loading.clone() {
-            let taken = slot.lock().unwrap().take();
-            if let Some(r) = taken {
-                self.loading = None;
-                match r {
-                    Ok((main, mon)) => {
-                        self.duration =
-                            main.data.len() as f64 / main.channels as f64 / main.rate as f64;
-                        self.shared.ended.store(false, Ordering::SeqCst);
-                        self.shared.playing.store(true, Ordering::SeqCst);
-                        let mut outs = Vec::new();
-                        match open_output(&self.device, main, self.shared.clone(), true, 0) {
-                            Ok(o) => outs.push(o),
-                            Err(e) => self.error = Some(format!("{e:#}")),
-                        }
-                        if let (Some(m), true) = (mon, self.error.is_none()) {
-                            match open_output(&self.monitor_dev, m, self.shared.clone(), false, 1) {
-                                Ok(o) => outs.push(o),
-                                Err(e) => self.error = Some(format!("Ascolto: {e:#}")),
-                            }
-                        }
-                        self.outputs = outs;
-                        if self.outputs.is_empty() {
-                            self.shared.playing.store(false, Ordering::SeqCst);
-                        }
-                    }
-                    Err(e) => self.error = Some(e),
-                }
-            } else {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(100));
-            }
+        self.poll_loading(ui);
+        if !self.devices.iter().any(|d| d.contains("CABLE")) {
+            theme::notice(
+                ui,
+                theme::warning(),
+                tr!(
+                    "⚠ VB-Audio Virtual Cable was not found. Install it (free) and restart the PC:"
+                ),
+            );
+            ui.hyperlink_to("https://vb-audio.com/Cable/", "https://vb-audio.com/Cable/");
+            ui.add_space(6.0);
         }
-        let has_cable = self.devices.iter().any(|d| d.contains("CABLE"));
-        if !has_cable {
-            egui::Frame::new().fill(theme::WARNING).corner_radius(6).inner_margin(8).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(egui::Color32::BLACK, "⚠ VB-Audio Virtual Cable non trovato. Installalo (gratuito) e riavvia il PC:");
-                    ui.hyperlink_to(egui::RichText::new("vb-audio.com/Cable").color(egui::Color32::BLACK).underline(), "https://vb-audio.com/Cable/");
-                });
-            });
-        }
-        theme::section(ui, "Dispositivo di uscita");
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("vm_dev")
-                .width(420.0)
-                .selected_text(&self.device)
-                .show_ui(ui, |ui| {
-                    for d in &self.devices {
-                        ui.selectable_value(&mut self.device, d.clone(), d);
-                    }
-                });
-            if ui.button("⟳ Aggiorna").clicked() {
-                self.scan();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.monitor, "Ascolta anche su");
-            ui.add_enabled_ui(self.monitor, |ui| {
-                egui::ComboBox::from_id_salt("vm_mon")
-                    .width(320.0)
-                    .selected_text(&self.monitor_dev)
+        theme::group(ui, tr!("Output device"), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt("vm_dev")
+                    .width(ui.available_width().min(520.0) - 120.0)
+                    .selected_text(&self.device)
                     .show_ui(ui, |ui| {
                         for d in &self.devices {
-                            ui.selectable_value(&mut self.monitor_dev, d.clone(), d);
+                            ui.selectable_value(&mut self.device, d.clone(), d);
                         }
                     });
+                if ui
+                    .button(format!("⟳ {}", tr!("Refresh")))
+                    .on_hover_text(tr!("Read the list of audio devices again"))
+                    .clicked()
+                {
+                    self.scan();
+                }
             });
+            theme::hint(
+                ui,
+                tr!("Choose “CABLE Input”: the audio goes into the virtual cable."),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.monitor, tr!("Also play it on"));
+                ui.add_enabled_ui(self.monitor, |ui| {
+                    egui::ComboBox::from_id_salt("vm_mon")
+                        .width(360.0)
+                        .selected_text(&self.monitor_dev)
+                        .show_ui(ui, |ui| {
+                            for d in &self.devices {
+                                ui.selectable_value(&mut self.monitor_dev, d.clone(), d);
+                            }
+                        });
+                });
+            });
+            theme::hint(
+                ui,
+                tr!("So you can hear what you are sending (e.g. on your headphones)."),
+            );
         });
-
-        theme::section(ui, "File audio");
-        let mut f = self.file.clone();
-        if widgets::file_row(ui, "File:", &mut f, "Audio", AUDIO_EXTS) {
-            self.stop();
+        ui.add_space(8.0);
+        theme::group(ui, tr!("Audio file"), |ui| {
+            let mut f = self.file.clone();
+            if widgets::file_row(ui, tr!("File:"), &mut f, tr!("Audio"), AUDIO_EXTS) {
+                self.stop();
+            }
+            self.file = f;
+            theme::hint(
+                ui,
+                tr!("MP3, WAV, FLAC, OGG, M4A… and also the audio track of a video."),
+            );
+        });
+        if let Some(e) = &self.error {
+            ui.add_space(6.0);
+            theme::notice(ui, theme::error(), &format!("✖ {e}"));
         }
-        self.file = f;
+    }
 
-        ui.add_space(10.0);
+    fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
         let playing = self.shared.playing.load(Ordering::Relaxed);
         let paused =
             !playing && !self.outputs.is_empty() && !self.shared.ended.load(Ordering::Relaxed);
-        theme::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (c, t) = if self.loading.is_some() {
-                    (theme::WARNING, "CARICAMENTO…")
-                } else if playing {
-                    (theme::SUCCESS, "IN RIPRODUZIONE")
-                } else if paused {
-                    (theme::WARNING, "IN PAUSA")
-                } else {
-                    (theme::SUBTEXT, "FERMO")
-                };
-                ui.label(egui::RichText::new("●").size(20.0).color(c));
-                ui.label(egui::RichText::new(t).size(17.0).strong().color(c));
-            });
+        let p = theme::pal();
+        ui.horizontal(|ui| {
+            let (c, t) = if self.loading.is_some() {
+                (p.warning, tr!("LOADING…"))
+            } else if playing {
+                (p.success, tr!("PLAYING"))
+            } else if paused {
+                (p.warning, tr!("PAUSED"))
+            } else {
+                (p.subtext, tr!("STOPPED"))
+            };
+            ui.label(egui::RichText::new("●").size(22.0).color(c));
+            ui.label(egui::RichText::new(t).size(18.0).strong().color(c));
             if !self.outputs.is_empty() && self.duration > 0.0 {
                 let mut pos = self.position().min(self.duration);
+                ui.label(format!("{} / {}", mmss(pos), mmss(self.duration)));
+                ui.spacing_mut().slider_width = (ui.available_width() - 20.0).max(120.0);
                 let r = ui.add(
                     egui::Slider::new(&mut pos, 0.0..=self.duration)
                         .show_value(false)
@@ -453,76 +490,88 @@ impl Tool for VirtualMic {
                         s.store(true, Ordering::SeqCst);
                     }
                 }
-                ui.label(format!("{} / {}", mmss(pos), mmss(self.duration)));
                 if playing {
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(200));
                 }
             }
-            ui.horizontal(|ui| {
-                let can = self.file.is_some()
-                    && env.deps.ff().is_some()
-                    && self.loading.is_none()
-                    && !self.device.is_empty();
-                if paused {
-                    if theme::primary(ui, "▶  RIPRENDI", true) {
-                        self.shared.playing.store(true, Ordering::SeqCst);
-                    }
-                } else if theme::primary(ui, "▶  PLAY", can && !playing) {
-                    self.start(env.deps.ff().unwrap(), env.ctx);
-                }
-                if ui
-                    .add_enabled(
-                        playing,
-                        egui::Button::new("⏸ PAUSA").min_size(egui::vec2(90.0, 34.0)),
-                    )
-                    .clicked()
-                {
-                    self.shared.playing.store(false, Ordering::SeqCst);
-                }
-                if ui
-                    .add_enabled(
-                        !self.outputs.is_empty(),
-                        egui::Button::new("■ STOP").min_size(egui::vec2(90.0, 34.0)),
-                    )
-                    .clicked()
-                {
-                    self.stop();
-                }
-                if ui
-                    .add_enabled(
-                        can,
-                        egui::Button::new("↺ RIAVVIA").min_size(egui::vec2(90.0, 34.0)),
-                    )
-                    .clicked()
-                {
-                    self.start(env.deps.ff().unwrap(), env.ctx);
-                }
-                let mut lp = self.shared.looping.load(Ordering::Relaxed);
-                let label = if lp { "⟳ LOOP ON" } else { "⟳ LOOP OFF" };
-                if ui.toggle_value(&mut lp, label).changed() {
-                    self.shared.looping.store(lp, Ordering::SeqCst);
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Volume");
-                if ui
-                    .add(
-                        egui::Slider::new(&mut self.volume, 0.0..=2.0)
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                    )
-                    .changed()
-                {
-                    self.shared
-                        .volume
-                        .store(self.volume.to_bits(), Ordering::SeqCst);
-                }
-            });
         });
-        if let Some(e) = &self.error {
-            ui.colored_label(theme::ERROR, format!("✖ {e}"));
-        }
-        theme::hint(ui, "Seleziona «CABLE Output» come microfono nelle tue app.");
+        ui.horizontal_wrapped(|ui| {
+            let reason = if env.deps.ff().is_none() {
+                tr!("ffmpeg is missing")
+            } else if self.file.is_none() {
+                tr!("Choose an audio file first")
+            } else if self.device.is_empty() {
+                tr!("Choose an output device")
+            } else {
+                ""
+            };
+            let can = reason.is_empty() && self.loading.is_none();
+            if paused {
+                if theme::primary(ui, &format!("▶  {}", tr!("Resume")), true, "") {
+                    self.shared.playing.store(true, Ordering::SeqCst);
+                }
+            } else if theme::primary(ui, &format!("▶  {}", tr!("Play")), can && !playing, reason)
+            {
+                self.start(env.deps.ff().unwrap(), env.ctx);
+            }
+            let big = egui::vec2(110.0, 40.0);
+            if ui
+                .add_enabled(
+                    playing,
+                    egui::Button::new(format!("⏸ {}", tr!("Pause"))).min_size(big),
+                )
+                .clicked()
+            {
+                self.shared.playing.store(false, Ordering::SeqCst);
+            }
+            if ui
+                .add_enabled(
+                    !self.outputs.is_empty(),
+                    egui::Button::new(format!("■ {}", tr!("Stop"))).min_size(big),
+                )
+                .clicked()
+            {
+                self.stop();
+            }
+            if ui
+                .add_enabled(
+                    can,
+                    egui::Button::new(format!("↺ {}", tr!("Restart"))).min_size(big),
+                )
+                .on_disabled_hover_text(reason)
+                .clicked()
+            {
+                self.start(env.deps.ff().unwrap(), env.ctx);
+            }
+            let mut lp = self.shared.looping.load(Ordering::Relaxed);
+            let label = if lp {
+                format!("⟳ {}", tr!("Loop: on"))
+            } else {
+                format!("⟳ {}", tr!("Loop: off"))
+            };
+            if ui
+                .add(egui::Button::selectable(lp, label).min_size(big))
+                .on_hover_text(tr!("Start again automatically at the end"))
+                .clicked()
+            {
+                lp = !lp;
+                self.shared.looping.store(lp, Ordering::SeqCst);
+            }
+            ui.separator();
+            ui.label(tr!("Volume"));
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.volume, 0.0..=2.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                )
+                .changed()
+            {
+                self.shared
+                    .volume
+                    .store(self.volume.to_bits(), Ordering::SeqCst);
+            }
+        });
     }
 }
 

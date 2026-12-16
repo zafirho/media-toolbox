@@ -1,5 +1,5 @@
-//! Estrattore HAR: salva i file contenuti in un archivio HAR (registrazione di rete del browser).
-//! Porting di estrattore_har.py, con anteprima, filtri per tipo e scelta dei singoli file.
+//! HAR extractor: saves the files contained in a HAR archive (network recording made by the browser),
+//! with preview, filters by type and choice of single files.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use base64::Engine;
 
 use crate::core::job::{Job, fmt_size};
 use crate::theme;
+use crate::tr;
 use crate::widgets;
 
 use super::{Category, Env, Need, Tool};
@@ -25,7 +26,7 @@ struct Entry {
 }
 
 const KINDS: [(&str, &[&str]); 8] = [
-    ("Immagini", &["image/"]),
+    ("Images", &["image/"]),
     ("Video", &["video/"]),
     ("Audio", &["audio/"]),
     ("Script", &["javascript", "ecmascript"]),
@@ -129,10 +130,10 @@ fn target_path(dest: &Path, url: &str, mime: &str, keep_tree: bool) -> PathBuf {
 }
 
 fn parse_har(path: &Path) -> Result<Vec<Entry>> {
-    let data =
-        std::fs::read(path).with_context(|| format!("Impossibile leggere {}", path.display()))?;
+    let data = std::fs::read(path)
+        .with_context(|| format!("{} {}", tr!("Cannot read"), path.display()))?;
     let v: serde_json::Value =
-        serde_json::from_slice(&data).context("Il file non è un HAR valido (JSON)")?;
+        serde_json::from_slice(&data).context(tr!("The file is not a valid HAR (JSON)"))?;
     let mut out = Vec::new();
     for e in v["log"]["entries"].as_array().cloned().unwrap_or_default() {
         let c = &e["response"]["content"];
@@ -183,11 +184,11 @@ impl Har {
     fn load(&mut self, p: PathBuf) {
         self.file = Some(p.clone());
         let slot = self.entries.clone();
-        self.load_job.start("Lettura del file HAR…", move |_| {
+        self.load_job.start(tr!("Reading the HAR file…"), move |_| {
             let v = parse_har(&p)?;
             let n = v.len();
             *slot.lock().unwrap() = v;
-            Ok(format!("{n} risorse con contenuto"))
+            Ok(tr!("{n} resources with content", n = n))
         });
     }
     fn visible(&self, e: &Entry) -> bool {
@@ -198,12 +199,26 @@ impl Har {
     }
 }
 
+fn kind_name(i: usize) -> &'static str {
+    match i {
+        0 => tr!("Images"),
+        1 => tr!("Video"),
+        2 => tr!("Audio"),
+        3 => tr!("Scripts"),
+        4 => "CSS",
+        5 => "HTML",
+        6 => "JSON",
+        7 => tr!("Fonts"),
+        _ => tr!("Other"),
+    }
+}
+
 impl Tool for Har {
     fn id(&self) -> &'static str {
         "har"
     }
     fn name(&self) -> &'static str {
-        "Estrattore HAR"
+        tr!("HAR extractor")
     }
     fn icon(&self) -> &'static str {
         "🌐"
@@ -212,7 +227,9 @@ impl Tool for Har {
         Category::File
     }
     fn description(&self) -> &'static str {
-        "Estrae immagini, video, script e altri file da un archivio HAR salvato dagli strumenti per sviluppatori del browser (Rete → Salva tutto come HAR)."
+        tr!(
+            "Extracts images, videos, scripts and other files from a HAR archive saved with the browser developer tools (Network → Save all as HAR)."
+        )
     }
     fn needs(&self) -> &'static [Need] {
         &[]
@@ -231,188 +248,220 @@ impl Tool for Har {
 
     fn ui(&mut self, ui: &mut egui::Ui, _env: &Env) {
         let running = self.job.is_running() || self.load_job.is_running();
-        ui.horizontal(|ui| {
-            ui.label("File HAR:");
-            ui.add(
-                egui::Label::new(
-                    self.file
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "nessuno".into()),
-                )
-                .truncate(),
-            );
-            if ui
-                .add_enabled(!running, egui::Button::new("Scegli…"))
-                .clicked()
-            {
-                if let Some(p) = widgets::pick_file("Seleziona file HAR", "HAR", &["har"]) {
-                    self.load(p);
-                }
-            }
-        });
-        self.load_job.ui(ui);
-
-        theme::section(ui, "Filtri");
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Dimensione minima");
-            ui.add(
-                egui::DragValue::new(&mut self.min_kb)
-                    .range(0.0..=100000.0)
-                    .speed(1.0)
-                    .suffix(" KB"),
-            );
-            ui.separator();
-            for (i, (n, _)) in KINDS.iter().enumerate() {
-                let mut on = self.kinds.contains(&i);
-                if ui.checkbox(&mut on, *n).changed() {
-                    if on {
-                        self.kinds.insert(i);
-                    } else {
-                        self.kinds.remove(&i);
+        theme::group(ui, tr!("HAR file"), |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!running, egui::Button::new(tr!("Browse…")))
+                    .clicked()
+                {
+                    if let Some(p) = widgets::pick_file(tr!("Choose a HAR file"), "HAR", &["har"]) {
+                        self.load(p);
                     }
                 }
-            }
-            let mut on = self.kinds.contains(&KINDS.len());
-            if ui.checkbox(&mut on, "Altro").changed() {
-                if on {
-                    self.kinds.insert(KINDS.len());
-                } else {
-                    self.kinds.remove(&KINDS.len());
+                let t = self
+                    .file
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| {
+                        tr!("none — you can also drag it onto the window").to_string()
+                    });
+                ui.add(egui::Label::new(t).truncate());
+            });
+            self.load_job.ui(ui);
+        });
+        ui.add_space(8.0);
+        theme::group(ui, tr!("Filters"), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr!("Minimum size"));
+                ui.add(
+                    egui::DragValue::new(&mut self.min_kb)
+                        .range(0.0..=100000.0)
+                        .speed(1.0)
+                        .suffix(" KB"),
+                );
+                ui.separator();
+                for i in 0..=KINDS.len() {
+                    let mut on = self.kinds.contains(&i);
+                    if ui.checkbox(&mut on, kind_name(i)).changed() {
+                        if on {
+                            self.kinds.insert(i);
+                        } else {
+                            self.kinds.remove(&i);
+                        }
+                    }
                 }
-            }
+            });
+            ui.horizontal(|ui| {
+                ui.label(tr!("Address contains:"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .desired_width(320.0)
+                        .hint_text("e.g. .jpg, cdn, video"),
+                );
+            });
         });
-        ui.horizontal(|ui| {
-            ui.label("Cerca nell'indirizzo:");
-            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(260.0));
-        });
-
+        ui.add_space(8.0);
         let (n_vis, n_sel, bytes) = {
             let mut entries = self.entries.lock().unwrap();
             let vis: Vec<usize> = (0..entries.len())
                 .filter(|&i| self.visible(&entries[i]))
                 .collect();
-            ui.horizontal(|ui| {
-                if ui.small_button("Seleziona tutti").clicked() {
-                    vis.iter().for_each(|&i| entries[i].selected = true);
-                }
-                if ui.small_button("Nessuno").clicked() {
-                    vis.iter().for_each(|&i| entries[i].selected = false);
-                }
-            });
-            egui::Frame::new()
-                .fill(theme::BG)
-                .corner_radius(6)
-                .inner_margin(6)
-                .show(ui, |ui| {
-                    ui.set_min_height(200.0);
-                    let row_h = 20.0;
-                    egui::ScrollArea::vertical()
-                        .max_height(300.0)
-                        .auto_shrink([false, false])
-                        .show_rows(ui, row_h, vis.len(), |ui, range| {
-                            for &i in &vis[range] {
-                                let e = &mut entries[i];
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut e.selected, "");
-                                    ui.add_sized(
-                                        [70.0, row_h],
-                                        egui::Label::new(
-                                            egui::RichText::new(fmt_size(e.size as u64))
-                                                .color(theme::SUBTEXT),
-                                        ),
-                                    );
-                                    ui.add_sized(
-                                        [150.0, row_h],
-                                        egui::Label::new(
-                                            egui::RichText::new(&e.mime).color(theme::SUBTEXT),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.add(egui::Label::new(&e.url).truncate())
-                                        .on_hover_text(&e.url);
-                                });
-                            }
-                        });
+            theme::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button(tr!("Select all")).clicked() {
+                        vis.iter().for_each(|&i| entries[i].selected = true);
+                    }
+                    if ui.button(tr!("Select none")).clicked() {
+                        vis.iter().for_each(|&i| entries[i].selected = false);
+                    }
                 });
-            let sel: Vec<&Entry> = vis
-                .iter()
-                .map(|&i| &entries[i])
-                .filter(|e| e.selected)
-                .collect();
-            (
-                vis.len(),
-                sel.len(),
-                sel.iter().map(|e| e.size).sum::<usize>(),
-            )
+                let p = theme::pal();
+                let h = widgets::list_height(ui, 0.4, 220.0);
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(6)
+                    .inner_margin(6)
+                    .show(ui, |ui| {
+                        ui.set_min_height(h);
+                        ui.set_width(ui.available_width());
+                        if vis.is_empty() {
+                            widgets::empty_hint(
+                                ui,
+                                h,
+                                tr!("No resource to show. Load a HAR file or relax the filters."),
+                            );
+                            return;
+                        }
+                        let row_h = 26.0;
+                        egui::ScrollArea::vertical()
+                            .max_height(h)
+                            .auto_shrink([false, false])
+                            .show_rows(ui, row_h, vis.len(), |ui, range| {
+                                for &i in &vis[range] {
+                                    let e = &mut entries[i];
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut e.selected, "");
+                                        ui.add_sized(
+                                            [80.0, row_h],
+                                            egui::Label::new(
+                                                egui::RichText::new(fmt_size(e.size as u64))
+                                                    .color(p.subtext),
+                                            ),
+                                        );
+                                        ui.add_sized(
+                                            [170.0, row_h],
+                                            egui::Label::new(
+                                                egui::RichText::new(&e.mime).color(p.subtext),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add(egui::Label::new(&e.url).truncate())
+                                            .on_hover_text(&e.url);
+                                    });
+                                }
+                            });
+                    });
+                let sel: Vec<&Entry> = vis
+                    .iter()
+                    .map(|&i| &entries[i])
+                    .filter(|e| e.selected)
+                    .collect();
+                (
+                    vis.len(),
+                    sel.len(),
+                    sel.iter().map(|e| e.size).sum::<usize>(),
+                )
+            })
         };
         theme::hint(
             ui,
-            &format!(
-                "{n_vis} visibili, {n_sel} selezionati ({})",
-                fmt_size(bytes as u64)
+            &tr!(
+                "{v} shown, {s} selected ({b})",
+                v = n_vis,
+                s = n_sel,
+                b = fmt_size(bytes as u64)
             ),
         );
+    }
 
-        theme::section(ui, "Destinazione");
-        widgets::folder_row(ui, "Cartella:", &mut self.dest, "da scegliere");
-        ui.checkbox(
-            &mut self.keep_tree,
-            "Ricrea la struttura delle cartelle (dominio\\percorso\\file)",
-        );
-        ui.add_space(8.0);
-        if theme::primary(
-            ui,
-            "⬇  Estrai",
-            !running && n_sel > 0 && self.dest.is_some(),
-        ) {
-            let entries = self.entries.lock().unwrap();
-            let chosen: Vec<Entry> = entries
-                .iter()
-                .filter(|e| self.visible(e) && e.selected)
-                .cloned()
-                .collect();
-            drop(entries);
-            let (dest, tree) = (self.dest.clone().unwrap(), self.keep_tree);
-            self.job.start("Estrazione…", move |job| {
-                let (mut ok, mut err) = (0, 0);
-                for (i, e) in chosen.iter().enumerate() {
-                    job.check()?;
-                    let path = target_path(&dest, &e.url, &e.mime, tree);
-                    let r = (|| -> Result<()> {
-                        if let Some(d) = path.parent() {
-                            std::fs::create_dir_all(d)?;
-                        }
-                        let bytes = if e.base64 {
-                            base64::engine::general_purpose::STANDARD
-                                .decode(e.text.trim().as_bytes())
-                                .context("base64 non valido")?
-                        } else {
-                            e.text.as_bytes().to_vec()
-                        };
-                        std::fs::write(&path, bytes)?;
-                        Ok(())
-                    })();
-                    match r {
-                        Ok(()) => {
-                            ok += 1;
-                            job.log(format!(
-                                "Estratto: {} ({})",
-                                path.display(),
-                                fmt_size(e.size as u64)
-                            ));
-                        }
-                        Err(er) => {
-                            err += 1;
-                            job.log(format!("Errore {}: {er:#}", e.url));
-                        }
-                    }
-                    job.progress((i + 1) as f32 / chosen.len() as f32);
-                }
-                job.add_output(dest.clone());
-                Ok(format!("File salvati: {ok}, errori: {err}"))
+    fn footer(&mut self, ui: &mut egui::Ui, _env: &Env) {
+        let running = self.job.is_running() || self.load_job.is_running();
+        let n_sel = {
+            let e = self.entries.lock().unwrap();
+            e.iter().filter(|x| self.visible(x) && x.selected).count()
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                widgets::folder_row(ui, tr!("Save to:"), &mut self.dest, tr!("choose a folder"));
+                ui.checkbox(
+                    &mut self.keep_tree,
+                    tr!("Recreate the folder structure (site\\path\\file)"),
+                );
             });
-        }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reason = if n_sel == 0 {
+                    tr!("Select at least one file")
+                } else if self.dest.is_none() {
+                    tr!("Choose the destination folder")
+                } else {
+                    ""
+                };
+                if theme::primary(
+                    ui,
+                    &format!("⬇  {}", tr!("Extract")),
+                    !running && reason.is_empty(),
+                    reason,
+                ) {
+                    let entries = self.entries.lock().unwrap();
+                    let chosen: Vec<Entry> = entries
+                        .iter()
+                        .filter(|e| self.visible(e) && e.selected)
+                        .cloned()
+                        .collect();
+                    drop(entries);
+                    let (dest, tree) = (self.dest.clone().unwrap(), self.keep_tree);
+                    self.job.start(tr!("Extracting…"), move |job| {
+                        let (mut ok, mut err) = (0, 0);
+                        for (i, e) in chosen.iter().enumerate() {
+                            job.check()?;
+                            let path = target_path(&dest, &e.url, &e.mime, tree);
+                            let r = (|| -> Result<()> {
+                                if let Some(d) = path.parent() {
+                                    std::fs::create_dir_all(d)?;
+                                }
+                                let bytes = if e.base64 {
+                                    base64::engine::general_purpose::STANDARD
+                                        .decode(e.text.trim().as_bytes())
+                                        .context("invalid base64")?
+                                } else {
+                                    e.text.as_bytes().to_vec()
+                                };
+                                std::fs::write(&path, bytes)?;
+                                Ok(())
+                            })();
+                            match r {
+                                Ok(()) => {
+                                    ok += 1;
+                                    job.log(format!(
+                                        "✔ {} ({})",
+                                        path.display(),
+                                        fmt_size(e.size as u64)
+                                    ));
+                                }
+                                Err(er) => {
+                                    err += 1;
+                                    job.log(format!("✖ {}: {er:#}", e.url));
+                                }
+                            }
+                            job.progress((i + 1) as f32 / chosen.len() as f32);
+                        }
+                        job.add_output(dest.clone());
+                        Ok(tr!("Files saved: {ok}, errors: {err}", ok = ok, err = err))
+                    });
+                }
+            });
+        });
         self.job.ui(ui);
     }
 }

@@ -1,5 +1,5 @@
-//! Imposta le date di creazione / modifica / accesso dei file (porting di imposta_data_file.py),
-//! ora anche su piu' file insieme e con la data letta dai metadati dei video.
+//! Sets the created / modified / accessed dates of files, one or many at once,
+//! with a chosen date or the recording date read from the video metadata.
 
 use std::path::{Path, PathBuf};
 
@@ -8,7 +8,8 @@ use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 
 use crate::core::job::Job;
 use crate::theme;
-use crate::widgets::FileList;
+use crate::tr;
+use crate::widgets::{self, FileList};
 
 use super::{Category, Env, Need, Tool};
 
@@ -58,16 +59,13 @@ fn set_times(
             std::ptr::null_mut(),
         );
         if h == INVALID_HANDLE_VALUE {
-            return Err(anyhow!(
-                "impossibile aprire il file (codice {})",
-                GetLastError()
-            ));
+            return Err(anyhow!("cannot open the file (code {})", GetLastError()));
         }
         let ok = SetFileTime(h, ptr(&c), ptr(&a), ptr(&m));
         let err = GetLastError();
         CloseHandle(h);
         if ok == 0 {
-            return Err(anyhow!("SetFileTime fallito (codice {err})"));
+            return Err(anyhow!("SetFileTime failed (code {err})"));
         }
     }
     Ok(())
@@ -118,6 +116,19 @@ fn media_date(ff: &crate::core::ffmpeg::Ff, path: &Path) -> Option<i64> {
     (ts > 86400 * 365).then_some(ts) // scarta 1970/1904 (metadati vuoti)
 }
 
+fn date_of(p: &Path) -> Option<[u32; 6]> {
+    let m = std::fs::metadata(p).and_then(|m| m.modified()).ok()?;
+    let t: chrono::DateTime<Local> = m.into();
+    Some([
+        t.day(),
+        t.month(),
+        t.year() as u32,
+        t.hour(),
+        t.minute(),
+        t.second(),
+    ])
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Src {
     Fixed,
@@ -139,7 +150,7 @@ impl FileDates {
     pub fn new(ctx: &egui::Context) -> Self {
         let n = Local::now();
         FileDates {
-            list: FileList::new(&[], "file"),
+            list: FileList::new(&[], "Files"),
             d: [n.day(), n.month(), n.year() as u32, n.hour(), n.minute(), 0],
             created: true,
             modified: true,
@@ -153,17 +164,18 @@ impl FileDates {
     fn fixed_ts(&self) -> Result<i64> {
         let d = &self.d;
         let nd = NaiveDate::from_ymd_opt(d[2] as i32, d[1], d[0])
-            .ok_or_else(|| anyhow!("Data non valida"))?;
+            .ok_or_else(|| anyhow!(tr!("Invalid date")))?;
         let ndt: NaiveDateTime = nd
             .and_hms_opt(d[3], d[4], d[5])
-            .ok_or_else(|| anyhow!("Ora non valida"))?;
+            .ok_or_else(|| anyhow!(tr!("Invalid time")))?;
         Local
             .from_local_datetime(&ndt)
             .earliest()
             .map(|t| t.timestamp())
-            .ok_or_else(|| anyhow!("Ora inesistente (cambio ora legale)"))
+            .ok_or_else(|| anyhow!(tr!("This time does not exist (daylight saving change)")))
     }
 
+    #[allow(dead_code)]
     fn load_from(&mut self, p: &Path) {
         if let Ok(m) = std::fs::metadata(p).and_then(|m| m.modified()) {
             let t: chrono::DateTime<Local> = m.into();
@@ -184,7 +196,7 @@ impl Tool for FileDates {
         "file_dates"
     }
     fn name(&self) -> &'static str {
-        "Imposta data file"
+        tr!("Set file dates")
     }
     fn icon(&self) -> &'static str {
         "📅"
@@ -193,7 +205,9 @@ impl Tool for FileDates {
         Category::File
     }
     fn description(&self) -> &'static str {
-        "Cambia data di creazione, modifica e ultimo accesso visibili in Windows, su uno o più file: data scelta a mano o data di ripresa letta dai metadati dei video."
+        tr!(
+            "Changes the created, modified and last-accessed dates shown by Windows, on one or many files: a date you choose, or the recording date read from the video metadata."
+        )
     }
     fn needs(&self) -> &'static [Need] {
         &[]
@@ -205,117 +219,197 @@ impl Tool for FileDates {
         self.list.add(paths);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, env: &Env) {
+    fn ui(&mut self, ui: &mut egui::Ui, _env: &Env) {
         let running = self.job.is_running();
-        self.list.toolbar(ui, !running);
-        self.list.list(ui, 140.0, |ui, _, p| {
-            if let Ok(m) = std::fs::metadata(p).and_then(|m| m.modified()) {
-                let t: chrono::DateTime<Local> = m.into();
-                ui.label(
-                    egui::RichText::new(format!("modificato {}", t.format("%d/%m/%Y %H:%M:%S")))
-                        .color(theme::SUBTEXT),
-                );
-            }
-        });
-        theme::section(ui, "Nuova data");
-        ui.add_enabled_ui(!running, |ui| {
-            ui.radio_value(&mut self.src, Src::Fixed, "Data scelta qui sotto");
-            ui.add_enabled_ui(self.src == Src::Fixed, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(24.0);
-                    let lim = [(1, 31), (1, 12), (1970, 2099), (0, 23), (0, 59), (0, 59)];
-                    for (i, sep) in ["/", "/", "   ore ", ":", ":", ""].iter().enumerate() {
-                        ui.add(egui::DragValue::new(&mut self.d[i]).range(lim[i].0..=lim[i].1).custom_formatter(move |v, _| {
-                            if i == 2 { format!("{v:.0}") } else { format!("{v:02.0}") }
-                        }));
-                        if !sep.is_empty() {
-                            ui.label(*sep);
-                        }
-                    }
-                    if ui.button("Adesso").clicked() {
-                        let n = Local::now();
-                        self.d = [n.day(), n.month(), n.year() as u32, n.hour(), n.minute(), n.second()];
-                    }
-                    if let Some(p) = self.list.current().cloned() {
-                        if ui.button("Copia dal file selezionato").clicked() {
-                            self.load_from(&p);
-                        }
+        let cur = self.list.current().cloned();
+        let fixed_err = self.fixed_ts().err().map(|e| e.to_string());
+        widgets::two_columns(
+            ui,
+            |ui| {
+                theme::group(ui, tr!("Files"), |ui| {
+                    self.list.toolbar(ui, !running);
+                    self.list
+                        .list(ui, widgets::list_height(ui, 0.4, 200.0), |ui, _, p| {
+                            if let Ok(m) = std::fs::metadata(p).and_then(|m| m.modified()) {
+                                let t: chrono::DateTime<Local> = m.into();
+                                ui.label(
+                                    egui::RichText::new(t.format("%d/%m/%Y %H:%M:%S").to_string())
+                                        .color(theme::subtext()),
+                                )
+                                .on_hover_text(tr!("Current modification date"));
+                            }
+                        });
+                });
+            },
+            |ui| {
+                theme::group(ui, tr!("New date"), |ui| {
+                    ui.add_enabled_ui(!running, |ui| {
+                        ui.radio_value(&mut self.src, Src::Fixed, tr!("A date I choose"));
+                        ui.add_enabled_ui(self.src == Src::Fixed, |ui| {
+                            ui.indent("fixed", |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let lim =
+                                        [(1, 31), (1, 12), (1970, 2099), (0, 23), (0, 59), (0, 59)];
+                                    for (i, sep) in
+                                        ["/", "/", "   ", ":", ":", ""].iter().enumerate()
+                                    {
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.d[i])
+                                                .range(lim[i].0..=lim[i].1)
+                                                .custom_formatter(move |v, _| {
+                                                    if i == 2 {
+                                                        format!("{v:.0}")
+                                                    } else {
+                                                        format!("{v:02.0}")
+                                                    }
+                                                }),
+                                        );
+                                        if !sep.is_empty() {
+                                            ui.label(*sep);
+                                        }
+                                    }
+                                });
+                                theme::hint(
+                                    ui,
+                                    tr!("day / month / year   hours : minutes : seconds"),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button(tr!("Now")).clicked() {
+                                        let n = Local::now();
+                                        self.d = [
+                                            n.day(),
+                                            n.month(),
+                                            n.year() as u32,
+                                            n.hour(),
+                                            n.minute(),
+                                            n.second(),
+                                        ];
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            cur.is_some(),
+                                            egui::Button::new(tr!("Copy from the selected file")),
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Some(d) = cur.as_deref().and_then(date_of) {
+                                            self.d = d;
+                                        }
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(tr!("Add"));
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.step)
+                                            .range(0..=86400)
+                                            .suffix(" s"),
+                                    );
+                                    ui.label(tr!("between one file and the next"));
+                                })
+                                .response
+                                .on_hover_text(tr!(
+                                    "Keeps the order of the list when sorting by date"
+                                ));
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.radio_value(
+                            &mut self.src,
+                            Src::Media,
+                            tr!("The recording date stored in each video (MP4, MOV…)"),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr!("Change:"));
+                            ui.checkbox(&mut self.created, tr!("created"));
+                            ui.checkbox(&mut self.modified, tr!("modified"));
+                            ui.checkbox(&mut self.accessed, tr!("last accessed"));
+                        });
+                    });
+                    if let (Src::Fixed, Some(e)) = (self.src, &fixed_err) {
+                        ui.colored_label(theme::error(), e);
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.add_space(24.0);
-                    ui.label("Aggiungi");
-                    ui.add(egui::DragValue::new(&mut self.step).range(0..=86400).suffix(" s"));
-                    theme::hint(ui, "tra un file e il successivo (mantiene l'ordine della lista quando si ordina per data)");
-                });
-            });
-            ui.radio_value(&mut self.src, Src::Media, "Data di ripresa dai metadati di ciascun video (MP4, MOV…)");
-            ui.horizontal(|ui| {
-                ui.label("Cambia:");
-                ui.checkbox(&mut self.created, "creazione");
-                ui.checkbox(&mut self.modified, "ultima modifica");
-                ui.checkbox(&mut self.accessed, "ultimo accesso");
-            });
-        });
+            },
+        );
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
+        let running = self.job.is_running();
         let fixed = self.fixed_ts();
-        if let (Src::Fixed, Err(e)) = (self.src, &fixed) {
-            ui.colored_label(theme::ERROR, e.to_string());
-        }
-        ui.add_space(8.0);
-        let can = !running
-            && !self.list.files.is_empty()
-            && (self.created || self.modified || self.accessed)
-            && (self.src == Src::Media && env.deps.ff().is_some()
-                || self.src == Src::Fixed && fixed.is_ok());
-        if theme::primary(ui, "✔  Applica", can) {
-            let (files, src, step, ff) = (
-                self.list.files.clone(),
-                self.src,
-                self.step as i64,
-                env.deps.ff(),
-            );
-            let (c, m, a) = (self.created, self.modified, self.accessed);
-            let base = fixed.unwrap_or(0);
-            self.job.start("Aggiorno le date…", move |job| {
-                let (mut ok, mut err) = (0, 0);
-                for (i, f) in files.iter().enumerate() {
-                    let ts = match src {
-                        Src::Fixed => Some(base + step * i as i64),
-                        Src::Media => ff.as_ref().and_then(|ff| media_date(ff, f)),
-                    };
-                    let name = f
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let Some(ts) = ts else {
-                        job.log(format!("— {name}: nessuna data nei metadati"));
-                        err += 1;
-                        continue;
-                    };
-                    match set_times(f, c.then_some(ts), a.then_some(ts), m.then_some(ts)) {
-                        Ok(()) => {
-                            ok += 1;
-                            let t = Local
-                                .timestamp_opt(ts, 0)
-                                .single()
-                                .map(|t| t.format("%d/%m/%Y %H:%M:%S").to_string())
-                                .unwrap_or_default();
-                            job.log(format!("✔ {name} → {t}"));
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reason = if self.list.files.is_empty() {
+                    tr!("Add at least one file")
+                } else if !(self.created || self.modified || self.accessed) {
+                    tr!("Tick at least one date to change")
+                } else if self.src == Src::Media && env.deps.ff().is_none() {
+                    tr!("ffmpeg is missing")
+                } else if self.src == Src::Fixed && fixed.is_err() {
+                    tr!("The date is not valid")
+                } else {
+                    ""
+                };
+                if theme::primary(
+                    ui,
+                    &format!("✔  {}", tr!("Apply")),
+                    !running && reason.is_empty(),
+                    reason,
+                ) {
+                    let (files, src, step, ff) = (
+                        self.list.files.clone(),
+                        self.src,
+                        self.step as i64,
+                        env.deps.ff(),
+                    );
+                    let (c, m, a) = (self.created, self.modified, self.accessed);
+                    let base = fixed.unwrap_or(0);
+                    self.job.start(tr!("Updating the dates…"), move |job| {
+                        let (mut ok, mut err) = (0, 0);
+                        for (i, f) in files.iter().enumerate() {
+                            let ts = match src {
+                                Src::Fixed => Some(base + step * i as i64),
+                                Src::Media => ff.as_ref().and_then(|ff| media_date(ff, f)),
+                            };
+                            let name = f
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            let Some(ts) = ts else {
+                                job.log(format!("— {name}: {}", tr!("no date in the metadata")));
+                                err += 1;
+                                continue;
+                            };
+                            match set_times(f, c.then_some(ts), a.then_some(ts), m.then_some(ts)) {
+                                Ok(()) => {
+                                    ok += 1;
+                                    let t = Local
+                                        .timestamp_opt(ts, 0)
+                                        .single()
+                                        .map(|t| t.format("%d/%m/%Y %H:%M:%S").to_string())
+                                        .unwrap_or_default();
+                                    job.log(format!("✔ {name} → {t}"));
+                                }
+                                Err(e) => {
+                                    err += 1;
+                                    job.log(format!("✖ {name}: {e:#}"));
+                                }
+                            }
+                            job.progress((i + 1) as f32 / files.len() as f32);
                         }
-                        Err(e) => {
-                            err += 1;
-                            job.log(format!("✖ {name}: {e:#}"));
+                        if !cfg!(windows) && c {
+                            job.log("Note: the creation date can be changed only on Windows.");
                         }
-                    }
-                    job.progress((i + 1) as f32 / files.len() as f32);
+                        Ok(tr!(
+                            "{ok} files updated, {err} unchanged",
+                            ok = ok,
+                            err = err
+                        ))
+                    });
                 }
-                if !cfg!(windows) && c {
-                    job.log("Nota: la data di creazione si può cambiare solo su Windows.");
-                }
-                Ok(format!("{ok} file aggiornati, {err} non modificati"))
             });
-        }
+        });
         self.job.ui(ui);
     }
 }

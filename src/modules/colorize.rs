@@ -19,6 +19,7 @@ use tract_onnx::prelude::*;
 use crate::core::ffmpeg::{Ff, VIDEO_EXTS, p, read_exact_or_eof, s};
 use crate::core::job::{Job, fmt_secs};
 use crate::theme;
+use crate::tr;
 use crate::widgets;
 
 use super::{Category, Env, Need, Tool};
@@ -144,7 +145,7 @@ fn predict_ab(plan: &Plan, lut: &ColorLut, gray: &[u8], w: usize, h: usize) -> R
     let arr = out[0].to_plain_array_view::<f32>()?;
     let sh = arr.shape().to_vec();
     if sh.len() != 4 || sh[1] != 2 {
-        bail!("Uscita del modello inattesa {sh:?} (serve [1,2,H,W])");
+        bail!("{} {sh:?} [1,2,H,W]", tr!("Unexpected model output"));
     }
     let (oh, ow) = (sh[2], sh[3]);
     let mut d = vec![0f32; oh * ow * 2];
@@ -195,7 +196,7 @@ fn compose(lut: &ColorLut, gray: &[u8], w: usize, h: usize, ab: &Ab, sat: f32, o
 pub fn load_model(path: &Path) -> Result<Plan> {
     let m = tract_onnx::onnx()
         .model_for_path(path)
-        .with_context(|| format!("Impossibile leggere il modello {}", path.display()))?
+        .with_context(|| format!("{} {}", tr!("Cannot read the model"), path.display()))?
         .with_input_fact(0, f32::fact([1, 1, IN, IN]).into())?
         .into_optimized()?
         .into_runnable()?;
@@ -234,7 +235,7 @@ fn load_state(path: &Path) -> Result<State> {
         .collect();
     let n = h * w * 2;
     if f.len() != n + 64 * 64 {
-        bail!("file di stato non valido");
+        bail!("invalid state file");
     }
     Ok(State {
         ab: Some(Ab {
@@ -297,7 +298,7 @@ impl Tool for Colorize {
         "colorize"
     }
     fn name(&self) -> &'static str {
-        "Colorizza (IA)"
+        tr!("Colorize (AI)")
     }
     fn icon(&self) -> &'static str {
         "🌈"
@@ -306,7 +307,9 @@ impl Tool for Colorize {
         Category::Video
     }
     fn description(&self) -> &'static str {
-        "Colorizza un video in bianco e nero con una rete neurale. I colori sono INVENTATI dal modello, stabilizzati nel tempo; la nitidezza resta quella originale. Il lavoro si può interrompere e riprendere."
+        tr!(
+            "Colorizes a black and white video with a neural network. Colours are INVENTED by the model and kept stable over time; sharpness stays the original one. The job can be stopped and resumed."
+        )
     }
     fn needs(&self) -> &'static [Need] {
         &[Need::Ffmpeg, Need::Model]
@@ -323,59 +326,53 @@ impl Tool for Colorize {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, env: &Env) {
+    fn ui(&mut self, ui: &mut egui::Ui, _env: &Env) {
         let running = self.job.is_running();
         let o = &mut self.o;
         ui.add_enabled_ui(!running, |ui| {
-            widgets::file_row(ui, "Video:", &mut self.video, "Video", VIDEO_EXTS);
-            theme::section(
-                ui,
-                "Prova su un pezzo breve (consigliato prima del video intero)",
-            );
-            ui.horizontal(|ui| {
-                ui.label("Da secondo");
-                ui.add(
-                    egui::DragValue::new(&mut o.from)
-                        .range(0.0..=1e6)
-                        .speed(1.0),
-                );
-                ui.label("durata (s, 0 = tutto il video)");
-                ui.add(egui::DragValue::new(&mut o.len).range(0.0..=1e6).speed(1.0));
-                if ui.button("Prova 30 s dal minuto 5").clicked() {
-                    o.from = 300.0;
-                    o.len = 30.0;
-                }
-                if ui.button("Tutto il video").clicked() {
-                    o.from = 0.0;
-                    o.len = 0.0;
-                }
+            theme::group(ui, tr!("Video"), |ui| {
+                widgets::file_row(ui, tr!("Black and white video:"), &mut self.video, tr!("Videos"), VIDEO_EXTS);
             });
-            theme::section(ui, "Opzioni");
-            egui::Grid::new("cz")
-                .num_columns(2)
-                .spacing([14.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Modello ogni N fotogrammi");
-                    ui.add(egui::Slider::new(&mut o.every, 1..=12))
-                        .on_hover_text(
-                            "Più basso = colori più precisi sui movimenti, ma più lento",
-                        );
+            ui.add_space(8.0);
+            theme::group(ui, tr!("Which part"), |ui| {
+                theme::hint(ui, tr!("Try a short piece first to check colours and speed, then do the whole video."));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr!("From second"));
+                    ui.add(egui::DragValue::new(&mut o.from).range(0.0..=1e6).speed(1.0));
+                    ui.label(tr!("length in seconds (0 = to the end)"));
+                    ui.add(egui::DragValue::new(&mut o.len).range(0.0..=1e6).speed(1.0));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(tr!("30-second test from minute 5")).clicked() {
+                        o.from = 300.0;
+                        o.len = 30.0;
+                    }
+                    if ui.button(tr!("Whole video")).clicked() {
+                        o.from = 0.0;
+                        o.len = 0.0;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            theme::group(ui, tr!("Options"), |ui| {
+                egui::Grid::new("cz").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                    ui.label(tr!("Run the model every N frames")).on_hover_text(tr!("Lower = more precise colours on movement, but slower"));
+                    ui.add(egui::Slider::new(&mut o.every, 1..=12));
                     ui.end_row();
-                    ui.label("Livellamento nel tempo");
-                    ui.add(egui::Slider::new(&mut o.smooth, 0.0..=0.95))
-                        .on_hover_text("0 = nessuno; più alto = colori più stabili");
+                    ui.label(tr!("Smoothing over time")).on_hover_text(tr!("0 = none; higher = steadier colours"));
+                    ui.add(egui::Slider::new(&mut o.smooth, 0.0..=0.95));
                     ui.end_row();
-                    ui.label("Intensità colori");
+                    ui.label(tr!("Colour intensity"));
                     ui.add(egui::Slider::new(&mut o.sat, 0.0..=2.0));
                     ui.end_row();
-                    ui.label("Sensibilità cambio scena");
+                    ui.label(tr!("Scene change sensitivity")).on_hover_text(tr!("Colours restart from scratch at every scene change"));
                     ui.add(egui::Slider::new(&mut o.cut, 5.0..=80.0));
                     ui.end_row();
-                    ui.label("Durata di ogni blocco salvato");
+                    ui.label(tr!("Length of each saved block")).on_hover_text(tr!("If the job stops, it resumes from the last completed block"));
                     ui.add(egui::Slider::new(&mut o.block_min, 1.0..=20.0).suffix(" min"));
                     ui.end_row();
-                    ui.label("Qualità (CRF) / velocità");
-                    ui.horizontal(|ui| {
+                    ui.label(tr!("Quality (CRF) / speed"));
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(egui::DragValue::new(&mut o.crf).range(12..=30));
                         for (i, n) in PRESETS.iter().enumerate() {
                             ui.radio_value(&mut o.preset, i, *n);
@@ -383,50 +380,47 @@ impl Tool for Colorize {
                     });
                     ui.end_row();
                     ui.label("");
-                    ui.checkbox(
-                        &mut o.keep_work,
-                        "Non cancellare la cartella di lavoro alla fine",
-                    );
+                    ui.checkbox(&mut o.keep_work, tr!("Keep the work folder at the end"));
                     ui.end_row();
                 });
+            });
         });
         theme::hint(
             ui,
-            "Se interrompi (o spegni il PC), riavvia con le stesse opzioni: riparte dall'ultimo blocco completato. Serve circa il doppio dello spazio del video finale.",
+            tr!(
+                "If you stop it (or turn off the PC), start again with the same options: it resumes from the last completed block. It needs about twice the space of the final video."
+            ),
         );
-        ui.add_space(8.0);
-        let can =
-            !running && self.video.is_some() && env.deps.ff().is_some() && env.deps.model.is_some();
-        if theme::primary(ui, "🌈  Colorizza", can) {
-            let (ff, video, model, o, cache) = (
-                env.deps.ff().unwrap(),
-                self.video.clone().unwrap(),
-                env.deps.model.clone().unwrap(),
-                self.o.clone(),
-                self.cache.clone(),
-            );
-            self.job.start("Colorizzazione…", move |job| {
-                let plan = {
-                    let mut c = cache.lock().unwrap();
-                    match &*c {
-                        Some((pth, pl)) if *pth == model => pl.clone(),
-                        _ => {
-                            job.status("Carico il modello…");
-                            let pl = load_model(&model)?;
-                            *c = Some((model.clone(), pl.clone()));
-                            pl
-                        }
-                    }
-                };
-                run(&ff, job, &plan, &video, &o)
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
+        let running = self.job.is_running();
+        ui.horizontal(|ui| {
+            if env.deps.model.is_none() {
+                theme::hint(ui, tr!("The model (colorization_eccv16.onnx) is missing: it is in the release zip, “models” folder."));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reason = if env.deps.ff().is_none() { tr!("ffmpeg is missing") } else if env.deps.model.is_none() { tr!("The colorization model is missing") } else if self.video.is_none() { tr!("Choose a video first") } else { "" };
+                if theme::primary(ui, &format!("🌈  {}", tr!("Colorize")), !running && reason.is_empty(), reason) {
+                    let (ff, video, model, o, cache) = (env.deps.ff().unwrap(), self.video.clone().unwrap(), env.deps.model.clone().unwrap(), self.o.clone(), self.cache.clone());
+                    self.job.start(tr!("Colorizing…"), move |job| {
+                        let plan = {
+                            let mut c = cache.lock().unwrap();
+                            match &*c {
+                                Some((pth, pl)) if *pth == model => pl.clone(),
+                                _ => {
+                                    job.status(tr!("Loading the model…"));
+                                    let pl = load_model(&model)?;
+                                    *c = Some((model.clone(), pl.clone()));
+                                    pl
+                                }
+                            }
+                        };
+                        run(&ff, job, &plan, &video, &o)
+                    });
+                }
             });
-        }
-        if env.deps.model.is_none() {
-            theme::hint(
-                ui,
-                "Manca il modello (colorization_eccv16.onnx): lo trovi nello zip della release, cartella «models».",
-            );
-        }
+        });
         self.job.ui(ui);
     }
 }
@@ -436,7 +430,7 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
     let (w, h, fps) = (info.width as usize, info.height as usize, info.fps);
     let trial = o.len > 0.0;
     let suff = if trial {
-        format!("_prova_{}s", o.from as u64)
+        format!("_test_{}s", o.from as u64)
     } else {
         String::new()
     };
@@ -446,8 +440,8 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
         .to_string_lossy()
         .into_owned();
     let dir = video.parent().unwrap_or(Path::new("."));
-    let out = dir.join(format!("{stem}_colorizzato{suff}.mp4"));
-    let work = dir.join(format!("{stem}_colorizza_lavoro{suff}"));
+    let out = dir.join(format!("{stem}_colorized{suff}.mp4"));
+    let work = dir.join(format!("{stem}_colorize_work{suff}"));
     std::fs::create_dir_all(&work)?;
     let n = o.every.max(1);
     let ch = ((o.block_min * 60.0 * fps / n as f64).round() as usize).max(1) * n;
@@ -462,20 +456,26 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
         "ogni={} liscia={} sat={} soglia={} da={} durata={} blocco={} crf={} preset={}",
         n, o.smooth, o.sat, o.cut, o.from, o.len, ch, o.crf, PRESETS[o.preset]
     );
-    let pf = work.join("parametri.txt");
+    let pf = work.join("settings.txt");
     if pf.exists() && std::fs::read_to_string(&pf)? != firma {
-        bail!(
-            "La cartella di lavoro «{}» è stata creata con impostazioni diverse.\nCancellala per ricominciare, oppure usa le stesse opzioni di prima.",
-            work.display()
-        );
+        bail!(tr!(
+            "The work folder “{d}” was created with different settings.\nDelete it to start again, or use the same options as before.",
+            d = work.display()
+        ));
     }
     std::fs::write(&pf, &firma)?;
-    let free_note = format!("Video {w}x{h}, {fps:.3} fps, circa {total} fotogrammi.");
+    let free_note = tr!(
+        "Video {w}x{h}, {fps} fps, about {n} frames.",
+        w = w,
+        h = h,
+        fps = format!("{fps:.3}"),
+        n = total
+    );
     job.log(free_note);
 
     let mut done_blocks = 0;
-    while work.join(format!("blocco_{done_blocks:04}.mp4")).exists()
-        && work.join(format!("stato_{done_blocks:04}.bin")).exists()
+    while work.join(format!("block_{done_blocks:04}.mp4")).exists()
+        && work.join(format!("state_{done_blocks:04}.bin")).exists()
     {
         done_blocks += 1;
     }
@@ -507,7 +507,7 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
     let mut rd = reader
         .stdout
         .take()
-        .ok_or_else(|| anyhow!("ffmpeg non ha uscita"))?;
+        .ok_or_else(|| anyhow!("ffmpeg: no output"))?;
     struct Kill(std::process::Child);
     impl Drop for Kill {
         fn drop(&mut self) {
@@ -522,10 +522,12 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
     let skip = done_blocks * ch;
     let mut finished = false;
     if skip > 0 {
-        job.log(format!(
-            "Ripresa: {done_blocks} blocchi già completati, salto {skip} fotogrammi…"
+        job.log(tr!(
+            "Resuming: {b} blocks already done, skipping {f} frames…",
+            b = done_blocks,
+            f = skip
         ));
-        job.status("Ripresa del lavoro interrotto…");
+        job.status(tr!("Resuming the interrupted job…"));
         for _ in 0..skip {
             job.check()?;
             if !read_exact_or_eof(&mut rd, &mut buf)? {
@@ -535,7 +537,7 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
         }
     }
     let mut st = if done_blocks > 0 {
-        load_state(&work.join(format!("stato_{:04}.bin", done_blocks - 1)))?
+        load_state(&work.join(format!("state_{:04}.bin", done_blocks - 1)))?
     } else {
         State::default()
     };
@@ -546,7 +548,7 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
     let mut rgb = vec![0u8; fsz * 3];
     while !finished {
         // ── un blocco ──
-        let part = work.join(format!("blocco_{c:04}.part.mp4"));
+        let part = work.join(format!("block_{c:04}.part.mp4"));
         let wargs = vec![
             s("-f"),
             s("rawvideo"),
@@ -614,7 +616,9 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
             let stdin = writer.as_mut().unwrap().stdin.as_mut().unwrap();
             let mut emit = |gray: &[u8], ab: &Ab, rgb: &mut Vec<u8>| -> Result<()> {
                 compose(&lut, gray, w, h, ab, o.sat, rgb);
-                stdin.write_all(rgb).context("ffmpeg (scrittura) si è chiuso inaspettatamente, vedi ffmpeg.log nella cartella di lavoro")
+                stdin.write_all(rgb).context(tr!(
+                    "ffmpeg (writer) closed unexpectedly, see ffmpeg.log in the work folder"
+                ))
             };
             for (i, g) in group.into_iter().enumerate() {
                 if (nb + i) % n == 0 {
@@ -663,19 +667,16 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
             let v = processed as f64 / el.max(0.001);
             let tot = total.max(1);
             job.progress(((skip + processed) as f32 / tot as f32).min(0.99));
-            job.status(format!(
-                "Blocco {}: {:.1} fotogrammi/s, circa {} rimasti",
-                c + 1,
-                v,
-                fmt_secs((tot.saturating_sub(skip + processed)) as f64 / v.max(0.001))
+            job.status(tr!(
+                "Block {b}: {v} frames/s, about {t} left",
+                b = c + 1,
+                v = format!("{v:.1}"),
+                t = fmt_secs((tot.saturating_sub(skip + processed)) as f64 / v.max(0.001))
             ));
         }
         if let Some(mut wr) = writer {
             if !pending.is_empty() {
-                let a = st
-                    .ab
-                    .clone()
-                    .ok_or_else(|| anyhow!("nessun colore calcolato"))?;
+                let a = st.ab.clone().ok_or_else(|| anyhow!("no colour computed"))?;
                 let stdin = wr.stdin.as_mut().unwrap();
                 for pg in pending.drain(..) {
                     compose(&lut, &pg, w, h, &a, o.sat, &mut rgb);
@@ -685,13 +686,14 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
             drop(wr.stdin.take());
             if !wr.wait()?.success() {
                 bail!(
-                    "ffmpeg (scrittura) ha dato errore, vedi ffmpeg.log in {}",
+                    "{} {}",
+                    tr!("ffmpeg (writer) failed, see ffmpeg.log in"),
                     work.display()
                 );
             }
-            std::fs::rename(&part, work.join(format!("blocco_{c:04}.mp4")))?;
-            save_state(&work.join(format!("stato_{c:04}.bin")), &st)?;
-            job.log(format!("Blocco {} completato", c + 1));
+            std::fs::rename(&part, work.join(format!("block_{c:04}.mp4")))?;
+            save_state(&work.join(format!("state_{c:04}.bin")), &st)?;
+            job.log(tr!("Block {b} completed", b = c + 1));
             c += 1;
         } else {
             break;
@@ -709,22 +711,22 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
         .map(|e| e.path())
         .filter(|p| {
             let n = p.file_name().unwrap_or_default().to_string_lossy();
-            n.starts_with("blocco_") && n.ends_with(".mp4") && !n.ends_with(".part.mp4")
+            n.starts_with("block_") && n.ends_with(".mp4") && !n.ends_with(".part.mp4")
         })
         .collect();
     blocks.sort();
     if blocks.is_empty() {
-        bail!("Nessun fotogramma elaborato: controlla il video e ffmpeg.log");
+        bail!(tr!("No frame processed: check the video and ffmpeg.log"));
     }
-    job.status(format!(
-        "Unisco {} blocchi e aggiungo l'audio originale…",
-        blocks.len()
+    job.status(tr!(
+        "Joining {n} blocks and adding the original audio…",
+        n = blocks.len()
     ));
     let list: String = blocks
         .iter()
         .map(|b| format!("file '{}'\n", b.file_name().unwrap().to_string_lossy()))
         .collect();
-    std::fs::write(work.join("lista.txt"), list)?;
+    std::fs::write(work.join("list.txt"), list)?;
     ff.run_in(
         &[
             s("-f"),
@@ -732,10 +734,10 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
             s("-safe"),
             s("0"),
             s("-i"),
-            s("lista.txt"),
+            s("list.txt"),
             s("-c"),
             s("copy"),
-            s("unito.mp4"),
+            s("joined.mp4"),
         ],
         job,
         0.0,
@@ -743,7 +745,7 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
         0.0,
         Some(&work),
     )?;
-    let mut a = vec![s("-i"), p(&work.join("unito.mp4"))];
+    let mut a = vec![s("-i"), p(&work.join("joined.mp4"))];
     if o.from > 0.0 {
         a.extend([s("-ss"), s(o.from)]);
     }
@@ -769,7 +771,7 @@ fn run(ff: &Ff, job: &Job, plan: &Plan, video: &Path, o: &Opts) -> Result<String
         let _ = std::fs::remove_dir_all(&work);
     }
     job.add_output(out.clone());
-    Ok(format!("Fatto: {}", out.display()))
+    Ok(tr!("Done: {f}", f = out.display()))
 }
 
 #[cfg(test)]
@@ -852,7 +854,7 @@ mod tests {
         };
         let r = run(&ff, &job, &plan, &d.join("bw_dark.mp4"), &o).unwrap();
         println!("{r}");
-        let out = d.join("bw_dark_colorizzato_prova_1s.mp4");
+        let out = d.join("bw_dark_colorized_test_1s.mp4");
         let i = ff.probe(&out).unwrap();
         println!("durata {}", i.duration);
         assert!((i.duration - 5.0).abs() < 0.2);

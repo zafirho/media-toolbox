@@ -1,31 +1,47 @@
-//! Unisci video e immagini in ordine (porting di unisci_video.py).
+//! Merge videos and photos into one video.
+//!
+//! - list reordered by dragging, with multi-selection (Ctrl/Shift), Delete, Ctrl+A;
+//! - every thumbnail and the large preview are produced with the SAME ffmpeg chain used for
+//!   the final render (rotation + fit to the output frame), so what you see is what you get;
+//! - render without timeline gaps: every piece gets exactly the same length for audio and video,
+//!   constant frame rate and the same colour range, PCM audio in the intermediate files,
+//!   then one stream copy + a single AAC encode (this fixes players such as VLC crashing
+//!   at the joins or at the end of the file).
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context, Result, bail};
 
 use crate::core::ffmpeg::{Ff, IMAGE_EXTS, MediaInfo, VIDEO_EXTS, has_ext, p, s};
-use crate::core::job::Job;
+use crate::core::job::{Job, fmt_secs};
 use crate::theme;
+use crate::tr;
 use crate::widgets;
 
 use super::{Category, Env, Tool};
 
 const DEFAULT_IMG_DUR: f64 = 3.0;
-const ROT: [(i32, &str, &str); 4] = [
-    (0, "Nessuna", ""),
-    (90, "90° orario", "transpose=1"),
-    (180, "180°", "vflip,hflip"),
-    (270, "90° antiorario", "transpose=2"),
-];
+const ROW_H: f32 = 74.0;
+const THUMB_W: u32 = 112;
+
+fn rot_filter(rot: u8) -> &'static str {
+    match rot % 4 {
+        1 => "transpose=1",
+        2 => "vflip,hflip",
+        3 => "transpose=2",
+        _ => "",
+    }
+}
 
 #[derive(Clone)]
 struct Item {
+    id: u64,
     path: PathBuf,
     image: bool,
-    rot: usize,
+    rot: u8, // quarter turns clockwise
     dur: f64,
-    selected: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -41,26 +57,147 @@ enum Vol {
     Strong,
 }
 
+// ─── Background workers: probe and previews ─────────────────────────
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    path: PathBuf,
+    rot: u8,
+    tw: u32,
+    th: u32,
+    w: u32,
+}
+
+enum Req {
+    Probe(PathBuf),
+    Thumb { key: Key, t: f64 },
+}
+enum Res {
+    Probe(PathBuf, Option<MediaInfo>),
+    Thumb(Key, Option<image::RgbaImage>),
+}
+
+struct Workers {
+    queue: Arc<(Mutex<VecDeque<Req>>, Condvar)>,
+    out: Arc<Mutex<Vec<Res>>>,
+    ff: Arc<Mutex<Option<Ff>>>,
+}
+
+impl Workers {
+    fn new(ctx: &egui::Context) -> Self {
+        let w = Workers {
+            queue: Default::default(),
+            out: Default::default(),
+            ff: Default::default(),
+        };
+        let n = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 4);
+        for _ in 0..n {
+            let (q, out, ff, ctx) = (w.queue.clone(), w.out.clone(), w.ff.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let req = {
+                        let (m, cv) = &*q;
+                        let mut g = m.lock().unwrap();
+                        while g.is_empty() {
+                            g = cv.wait(g).unwrap();
+                        }
+                        g.pop_front().unwrap()
+                    };
+                    let Some(ff) = ff.lock().unwrap().clone() else {
+                        continue;
+                    };
+                    let res = match req {
+                        Req::Probe(path) => Res::Probe(path.clone(), ff.probe(&path).ok()),
+                        Req::Thumb { key, t } => {
+                            let vf = format!(
+                                "{},scale={}:-2:flags=bicubic",
+                                fit_chain(key.rot, key.tw, key.th),
+                                key.w
+                            );
+                            let mut args = vec![];
+                            if t > 0.0 {
+                                args.extend([s("-ss"), format!("{t:.2}")]);
+                            }
+                            args.extend([s("-i"), p(&key.path)]);
+                            let img = ff
+                                .grab_rgba(&args, &vf)
+                                .or_else(|_| ff.grab_rgba(&[s("-i"), p(&key.path)], &vf))
+                                .ok();
+                            Res::Thumb(key, img)
+                        }
+                    };
+                    out.lock().unwrap().push(res);
+                    ctx.request_repaint();
+                }
+            });
+        }
+        w
+    }
+    fn push(&self, r: Req, front: bool) {
+        let (m, cv) = &*self.queue;
+        let mut g = m.lock().unwrap();
+        if front {
+            g.push_front(r)
+        } else {
+            g.push_back(r)
+        }
+        cv.notify_one();
+    }
+}
+
+/// Rotation + fit into the output frame with black bars (same chain as the render).
+fn fit_chain(rot: u8, tw: u32, th: u32) -> String {
+    let fit = format!(
+        "scale={tw}:{th}:force_original_aspect_ratio=decrease:out_range=tv,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+    );
+    match rot_filter(rot) {
+        "" => fit,
+        r => format!("{r},{fit}"),
+    }
+}
+
+// ─── Module ─────────────────────────────────────────────────────────
+
 pub struct Merge {
     items: Vec<Item>,
+    next_id: u64,
+    sel: HashSet<u64>,
+    focus: Option<u64>,
+    anchor: Option<usize>,
+    dragging: Option<Vec<u64>>,
     orient: Orient,
     vol: Vol,
     out: Option<PathBuf>,
     job: Job,
-    bulk_dur: f64,
+    workers: Workers,
+    infos: HashMap<PathBuf, Option<MediaInfo>>,
+    probing: HashSet<PathBuf>,
+    tex: HashMap<Key, Option<egui::TextureHandle>>,
 }
 
 impl Merge {
     pub fn new(ctx: &egui::Context) -> Self {
         Merge {
             items: vec![],
+            next_id: 1,
+            sel: HashSet::new(),
+            focus: None,
+            anchor: None,
+            dragging: None,
             orient: Orient::Auto,
             vol: Vol::Off,
             out: None,
             job: Job::new(ctx),
-            bulk_dur: DEFAULT_IMG_DUR,
+            workers: Workers::new(ctx),
+            infos: HashMap::new(),
+            probing: HashSet::new(),
+            tex: HashMap::new(),
         }
     }
+
     fn add(&mut self, paths: Vec<PathBuf>) {
         let mut paths: Vec<PathBuf> = paths
             .into_iter()
@@ -78,23 +215,424 @@ impl Merge {
             if !self.items.iter().any(|i| i.path == p) {
                 let image = has_ext(&p, IMAGE_EXTS);
                 self.items.push(Item {
+                    id: self.next_id,
                     path: p,
                     image,
                     rot: 0,
                     dur: DEFAULT_IMG_DUR,
-                    selected: false,
                 });
+                self.next_id += 1;
             }
         }
+        if self.focus.is_none() {
+            self.focus = self.items.first().map(|i| i.id);
+        }
+    }
+
+    fn info(&self, it: &Item) -> Option<&MediaInfo> {
+        self.infos.get(&it.path).and_then(|o| o.as_ref())
+    }
+
+    fn duration(&self, it: &Item) -> f64 {
+        if it.image {
+            it.dur
+        } else {
+            self.info(it).map(|i| i.duration).unwrap_or(0.0)
+        }
+    }
+
+    fn canvas(&self) -> (u32, u32) {
+        let dims: Vec<(u32, u32)> = self
+            .items
+            .iter()
+            .filter(|it| !it.image)
+            .filter_map(|it| {
+                let i = self.info(it)?;
+                let (mut w, mut h) = (i.disp_width, i.disp_height);
+                if it.rot % 2 == 1 {
+                    std::mem::swap(&mut w, &mut h);
+                }
+                (w > 0 && h > 0).then_some((w, h))
+            })
+            .collect();
+        target_resolution(&dims, self.orient)
+    }
+
+    /// Picks up worker results, starts missing probes / thumbnails.
+    fn pump(&mut self, env: &Env, tw: u32, th: u32, big_w: u32) {
+        *self.workers.ff.lock().unwrap() = env.deps.ff();
+        let results: Vec<Res> = std::mem::take(&mut *self.workers.out.lock().unwrap());
+        for r in results {
+            match r {
+                Res::Probe(path, info) => {
+                    self.probing.remove(&path);
+                    self.infos.insert(path, info);
+                }
+                Res::Thumb(key, img) => {
+                    let name = format!(
+                        "mg_{}_{}_{}_{}_{}",
+                        key.path.display(),
+                        key.rot,
+                        key.tw,
+                        key.th,
+                        key.w
+                    );
+                    let t = img.map(|i| widgets::texture(env.ctx, &name, &i));
+                    self.tex.insert(key, t);
+                }
+            }
+        }
+        if env.deps.ff().is_none() {
+            return;
+        }
+        for it in &self.items {
+            if !it.image
+                && !self.infos.contains_key(&it.path)
+                && self.probing.insert(it.path.clone())
+            {
+                self.workers.push(Req::Probe(it.path.clone()), false);
+            }
+        }
+        let focus = self.focus;
+        for it in &self.items {
+            let ready = it.image || self.infos.contains_key(&it.path);
+            if !ready {
+                continue;
+            }
+            let t = if it.image {
+                0.0
+            } else {
+                (self.duration(it) * 0.1).min(5.0)
+            };
+            let mut want = vec![(THUMB_W, false)];
+            if Some(it.id) == focus {
+                want.push((big_w, true));
+            }
+            for (w, front) in want {
+                let key = Key {
+                    path: it.path.clone(),
+                    rot: it.rot,
+                    tw,
+                    th,
+                    w,
+                };
+                if !self.tex.contains_key(&key) {
+                    self.tex.insert(key.clone(), None);
+                    self.workers.push(Req::Thumb { key, t }, front);
+                }
+            }
+        }
+    }
+
+    fn rotate_selected(&mut self, delta: u8) {
+        let ids = self.target_ids();
+        for it in self.items.iter_mut().filter(|i| ids.contains(&i.id)) {
+            it.rot = (it.rot + delta) % 4;
+        }
+    }
+
+    /// Selected items, or the focused one.
+    fn target_ids(&self) -> HashSet<u64> {
+        if self.sel.is_empty() {
+            self.focus.into_iter().collect()
+        } else {
+            self.sel.clone()
+        }
+    }
+
+    fn click_row(&mut self, idx: usize, ctrl: bool, shift: bool) {
+        let id = self.items[idx].id;
+        if shift {
+            let a = self.anchor.unwrap_or(idx);
+            let (lo, hi) = (a.min(idx), a.max(idx));
+            if !ctrl {
+                self.sel.clear();
+            }
+            for i in lo..=hi {
+                self.sel.insert(self.items[i].id);
+            }
+        } else if ctrl {
+            if !self.sel.insert(id) {
+                self.sel.remove(&id);
+            }
+            self.anchor = Some(idx);
+        } else {
+            self.sel.clear();
+            self.sel.insert(id);
+            self.anchor = Some(idx);
+        }
+        self.focus = Some(id);
+    }
+
+    /// Moves the dragged items so they start at position `to` (index in the current list).
+    fn move_block(&mut self, ids: &[u64], to: usize) {
+        let before = self.items[..to.min(self.items.len())]
+            .iter()
+            .filter(|i| ids.contains(&i.id))
+            .count();
+        let (moving, mut rest): (Vec<Item>, Vec<Item>) =
+            self.items.drain(..).partition(|i| ids.contains(&i.id));
+        let at = (to - before).min(rest.len());
+        rest.splice(at..at, moving);
+        self.items = rest;
+    }
+
+    fn list_ui(&mut self, ui: &mut egui::Ui, height: f32, tw: u32, th: u32) {
+        let p = theme::pal();
+        let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(4).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(height);
+            if self.items.is_empty() {
+                widgets::empty_hint(ui, height, tr!("Add videos and photos, or drag them onto the window. Then drag the rows to change the order."));
+                return;
+            }
+            let out = egui::ScrollArea::vertical().id_salt("merge_list").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+                let mut rects = Vec::with_capacity(self.items.len());
+                let mut action: Option<(usize, &'static str)> = None;
+                let n = self.items.len();
+                for idx in 0..n {
+                    let it = self.items[idx].clone();
+                    let w = ui.available_width();
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::click_and_drag());
+                    rects.push(rect);
+                    let selected = self.sel.contains(&it.id) || (self.sel.is_empty() && self.focus == Some(it.id));
+                    let being_dragged = self.dragging.as_ref().is_some_and(|d| d.contains(&it.id));
+                    let fill = if selected {
+                        p.accent.gamma_multiply(if p.dark { 0.45 } else { 0.22 })
+                    } else if resp.hovered() {
+                        p.hover
+                    } else if idx % 2 == 0 {
+                        p.card
+                    } else {
+                        p.panel
+                    };
+                    ui.painter().rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), 6.0, if being_dragged { fill.gamma_multiply(0.4) } else { fill });
+                    if selected {
+                        ui.painter().rect_stroke(rect.shrink(1.0), 6.0, egui::Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+                    }
+                    // row contents (registered after the background: buttons stay clickable)
+                    let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 5.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    cui.label(egui::RichText::new("⠿").size(22.0).color(p.subtext)).on_hover_text(tr!("Drag to reorder"));
+                    let key = Key { path: it.path.clone(), rot: it.rot, tw, th, w: THUMB_W };
+                    let th_h = 63.0;
+                    let th_w = th_h * tw as f32 / th as f32;
+                    match self.tex.get(&key).and_then(|t| t.as_ref()) {
+                        Some(t) => { cui.add(egui::Image::new((t.id(), egui::vec2(th_w, th_h)))); }
+                        None => {
+                            let (r, _) = cui.allocate_exact_size(egui::vec2(th_w, th_h), egui::Sense::hover());
+                            cui.painter().rect_filled(r, 4.0, p.bg);
+                            cui.put(r, egui::Spinner::new());
+                        }
+                    }
+                    cui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 170.0).max(120.0));
+                        let name = it.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        ui.add(egui::Label::new(egui::RichText::new(format!("{:>2}. {name}", idx + 1)).strong()).truncate()).on_hover_text(it.path.display().to_string());
+                        ui.horizontal(|ui| {
+                            if it.image {
+                                ui.label(egui::RichText::new(format!("🖼 {}", tr!("Photo"))).color(p.info));
+                                let mut d = it.dur;
+                                if ui.add(egui::DragValue::new(&mut d).range(0.5..=600.0).speed(0.1).suffix(" s")).on_hover_text(tr!("How long the photo stays on screen")).changed() {
+                                    self.items[idx].dur = d;
+                                }
+                            } else {
+                                match self.info(&it) {
+                                    Some(i) => {
+                                        let audio = if i.audio_streams > 0 { "" } else { tr!(" · no audio") };
+                                        ui.label(egui::RichText::new(format!("▶ {} · {}x{}{audio}", fmt_secs(i.duration), i.disp_width, i.disp_height)).color(p.subtext));
+                                    }
+                                    None if self.infos.contains_key(&it.path) => { ui.colored_label(p.error, tr!("unreadable file")); }
+                                    None => { ui.label(egui::RichText::new(tr!("reading…")).color(p.subtext)); }
+                                }
+                            }
+                            if it.rot != 0 {
+                                ui.colored_label(p.warning, format!("↻ {}°", it.rot as u32 * 90));
+                            }
+                        });
+                    });
+                    cui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("✕").on_hover_text(tr!("Remove from the list")).clicked() { action = Some((idx, "del")); }
+                        if ui.button("↻").on_hover_text(tr!("Rotate 90° clockwise")).clicked() { action = Some((idx, "cw")); }
+                        if ui.button("↺").on_hover_text(tr!("Rotate 90° counter-clockwise")).clicked() { action = Some((idx, "ccw")); }
+                    });
+                    // selection and dragging
+                    if resp.clicked() {
+                        action = Some((idx, if ctrl { "ctrl" } else if shift { "shift" } else { "click" }));
+                    }
+                    if resp.drag_started() {
+                        let ids: Vec<u64> = if self.sel.contains(&it.id) {
+                            self.items.iter().filter(|i| self.sel.contains(&i.id)).map(|i| i.id).collect()
+                        } else {
+                            vec![it.id]
+                        };
+                        self.dragging = Some(ids);
+                    }
+                }
+                match action {
+                    Some((i, "del")) => {
+                        let id = self.items[i].id;
+                        self.items.remove(i);
+                        self.sel.remove(&id);
+                        if self.focus == Some(id) { self.focus = self.items.get(i.min(self.items.len().saturating_sub(1))).map(|x| x.id); }
+                    }
+                    Some((i, "cw")) => self.items[i].rot = (self.items[i].rot + 1) % 4,
+                    Some((i, "ccw")) => self.items[i].rot = (self.items[i].rot + 3) % 4,
+                    Some((i, m)) => self.click_row(i, m == "ctrl", m == "shift"),
+                    None => {}
+                }
+                // drop position and auto-scroll
+                if let (Some(ids), Some(pos)) = (self.dragging.clone(), ui.ctx().pointer_interact_pos()) {
+                    let to = rects.iter().filter(|r| r.center().y < pos.y).count();
+                    let y = if to < rects.len() { rects[to].top() } else { rects.last().map(|r| r.bottom()).unwrap_or(0.0) };
+                    let x = rects.first().map(|r| r.x_range()).unwrap_or(egui::Rangef::new(0.0, 0.0));
+                    ui.painter().hline(x, y, egui::Stroke::new(4.0, p.accent));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    let clip = ui.clip_rect();
+                    if pos.y < clip.top() + 40.0 {
+                        ui.scroll_with_delta(egui::vec2(0.0, 12.0));
+                    } else if pos.y > clip.bottom() - 40.0 {
+                        ui.scroll_with_delta(egui::vec2(0.0, -12.0));
+                    }
+                    if ui.input(|i| i.pointer.any_released()) {
+                        self.move_block(&ids, to);
+                        self.dragging = None;
+                    }
+                }
+            });
+            let _ = out;
+        });
+        if self.dragging.is_some() && !ui.input(|i| i.pointer.any_down()) {
+            self.dragging = None;
+        }
+    }
+
+    fn preview_ui(&mut self, ui: &mut egui::Ui, tw: u32, th: u32, big_w: u32, height: f32) {
+        let p = theme::pal();
+        theme::card(ui, |ui| {
+            ui.label(
+                egui::RichText::new(tr!("Preview of the final video"))
+                    .size(17.0)
+                    .strong()
+                    .color(p.accent_text),
+            );
+            theme::hint(
+                ui,
+                &tr!(
+                    "Output frame {w}×{h}: this is exactly how the selected item will appear.",
+                    w = tw,
+                    h = th
+                ),
+            );
+            let Some(idx) = self
+                .focus
+                .and_then(|f| self.items.iter().position(|i| i.id == f))
+            else {
+                widgets::empty_hint(
+                    ui,
+                    height * 0.5,
+                    tr!("Select an item in the list to see it here."),
+                );
+                return;
+            };
+            let it = self.items[idx].clone();
+            let key = Key {
+                path: it.path.clone(),
+                rot: it.rot,
+                tw,
+                th,
+                w: big_w,
+            };
+            let max_w = ui.available_width();
+            let max_h = (height - 170.0).max(160.0);
+            let pw = max_w.min(max_h * tw as f32 / th as f32);
+            let ph = pw * th as f32 / tw as f32;
+            ui.vertical_centered(|ui| match self.tex.get(&key).and_then(|t| t.as_ref()) {
+                Some(t) => {
+                    ui.add(egui::Image::new((t.id(), egui::vec2(pw, ph))));
+                }
+                None => {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(pw, ph), egui::Sense::hover());
+                    ui.painter().rect_filled(r, 4.0, egui::Color32::BLACK);
+                    ui.put(r, egui::Spinner::new().size(32.0));
+                }
+            });
+            ui.add_space(6.0);
+            let name = it
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            ui.add(
+                egui::Label::new(egui::RichText::new(format!("{}. {name}", idx + 1)).strong())
+                    .truncate(),
+            );
+            let n_target = self.target_ids().len();
+            ui.horizontal_wrapped(|ui| {
+                let label = if n_target > 1 {
+                    tr!("Rotate {n} selected:", n = n_target)
+                } else {
+                    tr!("Rotate:").to_string()
+                };
+                ui.label(label);
+                if ui.button(format!("↺ {}", tr!("Left"))).clicked() {
+                    self.rotate_selected(3);
+                }
+                if ui.button(format!("↻ {}", tr!("Right"))).clicked() {
+                    self.rotate_selected(1);
+                }
+                if ui.button(format!("↕ {}", tr!("Upside down"))).clicked() {
+                    self.rotate_selected(2);
+                }
+                if ui
+                    .add_enabled(it.rot != 0, egui::Button::new(tr!("Reset")))
+                    .clicked()
+                {
+                    let ids = self.target_ids();
+                    self.items
+                        .iter_mut()
+                        .filter(|i| ids.contains(&i.id))
+                        .for_each(|i| i.rot = 0);
+                }
+            });
+            if it.image {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr!("Photo duration:"));
+                    let mut d = it.dur;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut d)
+                                .range(0.5..=600.0)
+                                .speed(0.1)
+                                .suffix(" s"),
+                        )
+                        .changed()
+                    {
+                        let ids = self.target_ids();
+                        self.items
+                            .iter_mut()
+                            .filter(|i| i.image && ids.contains(&i.id))
+                            .for_each(|i| i.dur = d);
+                    }
+                    if ui.button(tr!("Use for all photos")).clicked() {
+                        self.items
+                            .iter_mut()
+                            .filter(|i| i.image)
+                            .for_each(|i| i.dur = d);
+                    }
+                });
+            }
+        });
     }
 }
 
 fn file_time(p: &Path) -> std::time::SystemTime {
     std::fs::metadata(p)
         .map(|m| {
-            let c = m.created().unwrap_or(std::time::UNIX_EPOCH);
-            let mo = m.modified().unwrap_or(std::time::UNIX_EPOCH);
-            c.min(mo)
+            m.created()
+                .unwrap_or(std::time::UNIX_EPOCH)
+                .min(m.modified().unwrap_or(std::time::UNIX_EPOCH))
         })
         .unwrap_or(std::time::UNIX_EPOCH)
 }
@@ -104,7 +642,7 @@ impl Tool for Merge {
         "merge"
     }
     fn name(&self) -> &'static str {
-        "Unisci video e foto"
+        tr!("Merge videos & photos")
     }
     fn icon(&self) -> &'static str {
         "🎞"
@@ -113,7 +651,9 @@ impl Tool for Merge {
         Category::Video
     }
     fn description(&self) -> &'static str {
-        "Unisce video e immagini in un unico filmato, nell'ordine scelto, con rotazione, durata delle foto, formato orizzontale/verticale e volume equilibrato."
+        tr!(
+            "Joins videos and photos into a single video in the order you choose, with rotation, photo duration, landscape/portrait output and optional volume levelling."
+        )
     }
     fn busy(&self) -> bool {
         self.job.is_running()
@@ -125,249 +665,147 @@ impl Tool for Merge {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, env: &Env) {
+        let (tw, th) = self.canvas();
+        let big_w = 960;
+        self.pump(env, tw, th, big_w);
         let running = self.job.is_running();
+
+        // keyboard: Delete, Ctrl+A
+        if !running && !ui.ctx().egui_wants_keyboard_input() {
+            if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+                let ids = self.target_ids();
+                self.items.retain(|i| !ids.contains(&i.id));
+                self.sel.clear();
+                self.focus = self.items.first().map(|i| i.id);
+            }
+            if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
+                self.sel = self.items.iter().map(|i| i.id).collect();
+            }
+        }
+
         ui.add_enabled_ui(!running, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if theme::accent_button(ui, "＋ Video").clicked() {
-                    let v = widgets::pick_files("Seleziona video", "Video", VIDEO_EXTS);
+                if theme::accent_button(ui, &format!("＋ {}", tr!("Add videos…"))).clicked() {
+                    let v = widgets::pick_files(tr!("Choose videos"), tr!("Videos"), VIDEO_EXTS);
                     self.add(v);
                 }
-                if ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new("🖼 Immagini").color(egui::Color32::BLACK),
-                        )
-                        .fill(theme::INFO),
-                    )
-                    .clicked()
-                {
-                    let v = widgets::pick_files("Seleziona immagini", "Immagini", IMAGE_EXTS);
+                if theme::accent_button(ui, &format!("🖼 {}", tr!("Add photos…"))).clicked() {
+                    let v = widgets::pick_files(tr!("Choose photos"), tr!("Photos"), IMAGE_EXTS);
                     self.add(v);
                 }
-                if ui.button("📅 Ordina per data").clicked() {
+                ui.separator();
+                if ui.button(format!("📅 {}", tr!("Sort by date"))).on_hover_text(tr!("Oldest first (date the file was created or last modified)")).clicked() {
                     self.items.sort_by_key(|i| file_time(&i.path));
                 }
-                if ui.button("🔤 Ordina per nome").clicked() {
-                    self.items.sort_by_key(|i| {
-                        i.path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_lowercase())
-                    });
+                if ui.button(format!("🔤 {}", tr!("Sort by name"))).clicked() {
+                    self.items.sort_by_key(|i| i.path.file_name().map(|n| n.to_string_lossy().to_lowercase()));
                 }
-                if ui.button("Svuota").clicked() {
+                if ui.button(format!("⇅ {}", tr!("Reverse"))).clicked() {
+                    self.items.reverse();
+                }
+                if ui.add_enabled(!self.items.is_empty(), egui::Button::new(tr!("Clear list"))).clicked() {
                     self.items.clear();
+                    self.sel.clear();
+                    self.focus = None;
                 }
-                theme::hint(ui, "Ctrl+clic sulle caselle per selezionare più elementi");
             });
+            let total: f64 = self.items.iter().map(|i| self.duration(i)).sum();
+            let nsel = self.sel.len();
+            let mut info = tr!("{n} items · total {d} · output {w}×{h}", n = self.items.len(), d = fmt_secs(total), w = tw, h = th);
+            if nsel > 1 {
+                info += &tr!(" · {n} selected", n = nsel);
+            }
+            theme::hint(ui, &format!("{info}   ·   {}", tr!("Drag rows to reorder · Ctrl/Shift+click to select several · Del removes")));
+            ui.add_space(4.0);
 
-            // Modifica di gruppo
-            let nsel = self.items.iter().filter(|i| i.selected).count();
-            if nsel > 0 {
-                theme::card(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!("{nsel} selezionati:"));
-                        for (k, (_, name, _)) in ROT.iter().enumerate() {
-                            if ui.button(format!("↻ {name}")).clicked() {
-                                self.items
-                                    .iter_mut()
-                                    .filter(|i| i.selected)
-                                    .for_each(|i| i.rot = k);
-                            }
-                        }
-                        ui.separator();
-                        ui.add(
-                            egui::DragValue::new(&mut self.bulk_dur)
-                                .range(0.5..=600.0)
-                                .speed(0.5)
-                                .suffix(" s"),
-                        );
-                        if ui.button("Durata alle foto").clicked() {
-                            let d = self.bulk_dur;
-                            self.items
-                                .iter_mut()
-                                .filter(|i| i.selected && i.image)
-                                .for_each(|i| i.dur = d);
-                        }
-                        ui.separator();
-                        if ui.button("✕ Rimuovi").clicked() {
-                            self.items.retain(|i| !i.selected);
-                        }
-                        if ui.button("Deseleziona").clicked() {
-                            self.items.iter_mut().for_each(|i| i.selected = false);
-                        }
-                    });
+            let height = widgets::list_height(ui, 0.58, 320.0);
+            let wide = ui.available_width() >= 950.0;
+            if wide {
+                let left_w = ui.available_width() * 0.56;
+                ui.horizontal_top(|ui| {
+                    let td = egui::Layout::top_down(egui::Align::Min);
+                    ui.allocate_ui_with_layout(egui::vec2(left_w, height + 10.0), td, |ui| self.list_ui(ui, height, tw, th));
+                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height + 10.0), td, |ui| self.preview_ui(ui, tw, th, big_w, height));
                 });
+            } else {
+                self.list_ui(ui, height, tw, th);
+                ui.add_space(8.0);
+                self.preview_ui(ui, tw, th, big_w, height);
             }
 
-            egui::Frame::new()
-                .fill(theme::BG)
-                .corner_radius(6)
-                .inner_margin(6)
-                .show(ui, |ui| {
-                    ui.set_min_height(260.0);
-                    if self.items.is_empty() {
-                        widgets::empty_hint(
-                            ui,
-                            248.0,
-                            "Aggiungi video e immagini, o trascinali qui.",
-                        );
-                        return;
-                    }
-                    egui::ScrollArea::vertical()
-                        .max_height(320.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            let mut action: Option<(usize, i32)> = None;
-                            let n = self.items.len();
-                            egui::Grid::new("merge_items")
-                                .num_columns(6)
-                                .striped(true)
-                                .spacing([10.0, 4.0])
-                                .show(ui, |ui| {
-                                    for (i, it) in self.items.iter_mut().enumerate() {
-                                        let name = it
-                                            .path
-                                            .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy()
-                                            .into_owned();
-                                        ui.checkbox(&mut it.selected, format!("{:02}", i + 1));
-                                        let col = if it.rot != 0 {
-                                            theme::WARNING
-                                        } else if it.image {
-                                            theme::INFO
-                                        } else {
-                                            theme::TEXT
-                                        };
-                                        ui.horizontal(|ui| {
-                                            ui.set_width(300.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(format!(
-                                                        "{} {name}",
-                                                        if it.image { "🖼" } else { "▶" }
-                                                    ))
-                                                    .color(col),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(it.path.display().to_string());
-                                        });
-                                        if it.image {
-                                            ui.add(
-                                                egui::DragValue::new(&mut it.dur)
-                                                    .range(0.5..=600.0)
-                                                    .speed(0.1)
-                                                    .suffix(" s"),
-                                            );
-                                        } else {
-                                            ui.label("—");
-                                        }
-                                        egui::ComboBox::from_id_salt(("rot", i))
-                                            .width(120.0)
-                                            .selected_text(ROT[it.rot].1)
-                                            .show_ui(ui, |ui| {
-                                                for (k, (_, nm, _)) in ROT.iter().enumerate() {
-                                                    ui.selectable_value(&mut it.rot, k, *nm);
-                                                }
-                                            });
-                                        let dt: chrono::DateTime<chrono::Local> =
-                                            file_time(&it.path).into();
-                                        ui.label(
-                                            egui::RichText::new(
-                                                dt.format("%Y-%m-%d %H:%M").to_string(),
-                                            )
-                                            .color(theme::SUBTEXT),
-                                        );
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .add_enabled(i > 0, egui::Button::new("↑").small())
-                                                .clicked()
-                                            {
-                                                action = Some((i, -1));
-                                            }
-                                            if ui
-                                                .add_enabled(
-                                                    i + 1 < n,
-                                                    egui::Button::new("↓").small(),
-                                                )
-                                                .clicked()
-                                            {
-                                                action = Some((i, 1));
-                                            }
-                                            if ui.small_button("✕").clicked() {
-                                                action = Some((i, 0));
-                                            }
-                                        });
-                                        ui.end_row();
-                                    }
-                                });
-                            match action {
-                                Some((i, 0)) => {
-                                    self.items.remove(i);
-                                }
-                                Some((i, d)) => {
-                                    self.items.swap(i, (i as i32 + d) as usize);
-                                }
-                                None => {}
-                            }
-                        });
-                });
-
-            theme::section(ui, "Uscita");
-            egui::Grid::new("merge_opts")
-                .num_columns(2)
-                .spacing([14.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Formato");
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.orient, Orient::Auto, "Automatico");
-                        ui.radio_value(&mut self.orient, Orient::Land, "Orizzontale");
-                        ui.radio_value(&mut self.orient, Orient::Port, "Verticale");
-                        theme::hint(
-                            ui,
-                            "(auto = orizzontale se c'è almeno un video orizzontale)",
-                        );
+            ui.add_space(8.0);
+            theme::group(ui, tr!("Output"), |ui| {
+                egui::Grid::new("merge_opts").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                    ui.label(tr!("Shape"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.radio_value(&mut self.orient, Orient::Auto, tr!("Automatic")).on_hover_text(tr!("Landscape if at least one video is landscape, otherwise portrait"));
+                        ui.radio_value(&mut self.orient, Orient::Land, tr!("Landscape"));
+                        ui.radio_value(&mut self.orient, Orient::Port, tr!("Portrait"));
                     });
                     ui.end_row();
-                    ui.label("Volume audio");
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.vol, Vol::Off, "Originale (consigliato)");
-                        ui.radio_value(&mut self.vol, Vol::Clean, "Equilibra (pulito)");
-                        ui.radio_value(&mut self.vol, Vol::Strong, "Forte (compresso)");
-                    });
-                    ui.end_row();
-                    ui.label("File di uscita");
-                    ui.horizontal(|ui| {
-                        let t = self
-                            .out
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "non scelto".into());
-                        ui.add(egui::Label::new(t).truncate());
-                        if ui.button("Salva come…").clicked() {
-                            if let Some(p) = widgets::save_file(
-                                "Salva come",
-                                "unito.mp4",
-                                "Video",
-                                &["mp4", "mkv"],
-                            ) {
-                                self.out = Some(p);
-                            }
-                        }
+                    ui.label(tr!("Audio volume"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.radio_value(&mut self.vol, Vol::Off, tr!("Original (recommended)"));
+                        ui.radio_value(&mut self.vol, Vol::Clean, tr!("Level (clean)")).on_hover_text(tr!("Raises quiet clips with plain gain, never distorts"));
+                        ui.radio_value(&mut self.vol, Vol::Strong, tr!("Loud (compressed)")).on_hover_text(tr!("Light compression and a soft limiter for very quiet clips"));
                     });
                     ui.end_row();
                 });
+            });
         });
-        ui.add_space(8.0);
-        let can =
-            !running && self.items.len() >= 2 && self.out.is_some() && env.deps.ff().is_some();
-        if theme::primary(ui, "▶  Unisci tutto", can) {
-            self.start(env);
-        }
-        if self.items.len() < 2 {
-            theme::hint(ui, "Servono almeno 2 elementi.");
-        }
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
+        let running = self.job.is_running();
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                if ui.button(format!("💾 {}", tr!("Save as…"))).clicked() {
+                    if let Some(p) =
+                        widgets::save_file(tr!("Save as"), "merged.mp4", "MP4", &["mp4"])
+                    {
+                        self.out = Some(p);
+                    }
+                }
+            });
+            let t = self
+                .out
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| tr!("choose where to save the video").to_string());
+            ui.add(
+                egui::Label::new(egui::RichText::new(t).color(if self.out.is_some() {
+                    theme::text()
+                } else {
+                    theme::subtext()
+                }))
+                .truncate(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reason = if self.items.len() < 2 {
+                    tr!("Add at least 2 items")
+                } else if self.out.is_none() {
+                    tr!("Choose the output file first (Save as…)")
+                } else if env.deps.ff().is_none() {
+                    tr!("ffmpeg is missing")
+                } else if self
+                    .items
+                    .iter()
+                    .any(|i| !i.image && !self.infos.contains_key(&i.path))
+                {
+                    tr!("Still reading the files…")
+                } else {
+                    ""
+                };
+                if theme::primary(
+                    ui,
+                    &format!("▶  {}", tr!("Merge")),
+                    !running && reason.is_empty(),
+                    reason,
+                ) {
+                    self.start(env);
+                }
+            });
+        });
         self.job.ui(ui);
     }
 }
@@ -416,10 +854,10 @@ fn measure_loudness(
     }
 }
 
-/// Solo verso l'alto, mai distorsione. Restituisce (filtro, nota).
+/// Only upwards, never distortion. Returns (filter, note).
 fn audio_filter(ff: &Ff, path: &Path, a_idx: usize, vol: Vol) -> (Option<String>, String) {
     let cfg = match vol {
-        Vol::Off => return (None, "volume originale".into()),
+        Vol::Off => return (None, tr!("original volume").into()),
         Vol::Clean => VolCfg {
             target: -20.0,
             max_gain: 9.0,
@@ -437,11 +875,17 @@ fn audio_filter(ff: &Ff, path: &Path, a_idx: usize, vol: Vol) -> (Option<String>
         HP.to_string()
     };
     let Some((loud, peak)) = measure_loudness(ff, path, a_idx, cfg.target, &pre) else {
-        return (None, "non misurabile (silenzio?): lasciato com'è".into());
+        return (
+            None,
+            tr!("cannot be measured (silence?): left as is").into(),
+        );
     };
     let mut gain = cfg.target - loud;
     if gain <= 0.5 {
-        return (None, format!("già abbastanza forte ({loud:.1} LUFS)"));
+        return (
+            None,
+            tr!("already loud enough ({l} LUFS)", l = format!("{loud:.1}")),
+        );
     }
     gain = gain.min(cfg.max_gain);
     gain = if cfg.compress {
@@ -452,7 +896,10 @@ fn audio_filter(ff: &Ff, path: &Path, a_idx: usize, vol: Vol) -> (Option<String>
     if gain <= 0.5 {
         return (
             None,
-            format!("picchi troppo alti ({peak:.1} dBTP): lasciato com'è"),
+            tr!(
+                "peaks too high ({p} dBTP): left as is",
+                p = format!("{peak:.1}")
+            ),
         );
     }
     let mut chain = format!("{pre},volume={gain:.2}dB");
@@ -461,14 +908,11 @@ fn audio_filter(ff: &Ff, path: &Path, a_idx: usize, vol: Vol) -> (Option<String>
     }
     (
         Some(chain),
-        format!(
-            "{loud:.1} LUFS -> circa {:.1} LUFS (+{gain:.1} dB)",
-            loud + gain
-        ),
+        format!("{loud:.1} LUFS -> {:.1} LUFS (+{gain:.1} dB)", loud + gain),
     )
 }
 
-/// Se ci sono piu' tracce audio sceglie quella con il volume medio piu' alto.
+/// With several audio tracks picks the one with the highest mean volume.
 fn pick_audio_track(ff: &Ff, path: &Path, n: usize) -> usize {
     if n <= 1 {
         return 0;
@@ -506,21 +950,9 @@ fn pick_audio_track(ff: &Ff, path: &Path, n: usize) -> usize {
     best.0
 }
 
-// ─── Unione ─────────────────────────────────────────────────────────
+// ─── Render ─────────────────────────────────────────────────────────
 
-fn target_resolution(items: &[Item], infos: &[Option<MediaInfo>], orient: Orient) -> (u32, u32) {
-    let mut dims = Vec::new();
-    for (it, inf) in items.iter().zip(infos) {
-        if let (false, Some(i)) = (it.image, inf) {
-            let (mut w, mut h) = (i.disp_width, i.disp_height);
-            if ROT[it.rot].0 % 180 == 90 {
-                std::mem::swap(&mut w, &mut h);
-            }
-            if w > 0 && h > 0 {
-                dims.push((w, h));
-            }
-        }
-    }
+fn target_resolution(dims: &[(u32, u32)], orient: Orient) -> (u32, u32) {
     if dims.is_empty() {
         return if orient == Orient::Port {
             (1080, 1920)
@@ -549,9 +981,10 @@ impl Merge {
         let Some(ff) = env.deps.ff() else { return };
         let Some(out) = self.out.clone() else { return };
         let items = self.items.clone();
+        let infos = self.infos.clone();
         let (orient, vol) = (self.orient, self.vol);
-        self.job.start("Unione in corso…", move |job| {
-            run_merge(&ff, job, &items, orient, vol, &out)
+        self.job.start(tr!("Merging…"), move |job| {
+            run_merge(&ff, job, &items, &infos, orient, vol, &out)
         });
     }
 }
@@ -560,33 +993,45 @@ fn run_merge(
     ff: &Ff,
     job: &Job,
     items: &[Item],
+    infos: &HashMap<PathBuf, Option<MediaInfo>>,
     orient: Orient,
     vol: Vol,
     out: &Path,
 ) -> Result<String> {
-    job.status("Analisi dei file…");
-    let infos: Vec<Option<MediaInfo>> = items
+    job.status(tr!("Reading the files…"));
+    let mut info_of: Vec<Option<MediaInfo>> = Vec::new();
+    for it in items {
+        if it.image {
+            info_of.push(None);
+            continue;
+        }
+        let i = match infos.get(&it.path).cloned().flatten() {
+            Some(i) => i,
+            None => ff.probe(&it.path)?,
+        };
+        if !i.has_video {
+            bail!(
+                "{} {}",
+                it.path.display(),
+                tr!("does not contain a readable video")
+            );
+        }
+        info_of.push(Some(i));
+    }
+    let dims: Vec<(u32, u32)> = items
         .iter()
-        .map(|it| {
-            let r = ff.probe(&it.path);
-            if let Err(e) = &r {
-                job.log(format!("ATTENZIONE {}: {e:#}", it.path.display()));
-            }
-            r.ok()
+        .zip(&info_of)
+        .filter_map(|(it, i)| {
+            let i = i.as_ref()?;
+            Some(if it.rot % 2 == 1 {
+                (i.disp_height, i.disp_width)
+            } else {
+                (i.disp_width, i.disp_height)
+            })
         })
         .collect();
-    for (it, inf) in items.iter().zip(&infos) {
-        if !it.image && inf.as_ref().map(|i| !i.has_video).unwrap_or(true) {
-            bail!("{} non contiene un video leggibile", it.path.display());
-        }
-    }
-    let (tw, th) = target_resolution(items, &infos, orient);
-    let raw_fps = infos
-        .iter()
-        .zip(items)
-        .filter(|(_, it)| !it.image)
-        .filter_map(|(i, _)| i.as_ref().map(|i| i.fps))
-        .fold(0.0, f64::max);
+    let (tw, th) = target_resolution(&dims, orient);
+    let raw_fps = info_of.iter().flatten().map(|i| i.fps).fold(0.0, f64::max);
     let mut fps = if raw_fps > 0.0 { raw_fps } else { 30.0 };
     for c in [60.0, 50.0, 30.0, 25.0, 24.0] {
         if (fps - c).abs() < 1.0 {
@@ -594,78 +1039,96 @@ fn run_merge(
             break;
         }
     }
-    job.log(format!("Formato di uscita: {tw}x{th} @ {fps} fps"));
-    let total: f64 = items
+    let fps = fps.round().max(1.0);
+    job.log(format!("{} {tw}x{th} @ {fps} fps", tr!("Output format:")));
+
+    // exact length of every piece, in whole frames
+    let seg_durs: Vec<f64> = items
         .iter()
-        .zip(&infos)
+        .zip(&info_of)
         .map(|(it, i)| {
-            if it.image {
+            let d = if it.image {
                 it.dur
             } else {
                 i.as_ref().map(|i| i.duration).unwrap_or(0.0)
-            }
+            };
+            (d * fps).round().max(1.0) / fps
         })
-        .sum();
+        .collect();
+    let total: f64 = seg_durs.iter().sum();
 
-    let tmp = std::env::temp_dir().join(format!("mediatoolbox_merge_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!(
+        "mediatoolbox_merge_{}_{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_millis()
+    ));
     std::fs::create_dir_all(&tmp)?;
     let _cleanup = TempDir(tmp.clone());
-    let scale = format!(
-        "scale={tw}:{th}:force_original_aspect_ratio=decrease,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p"
-    );
     let venc = [
-        s("-r"),
-        format!("{fps}"),
         s("-c:v"),
         s("libx264"),
         s("-crf"),
-        s("18"),
+        s("17"),
         s("-preset"),
         s("fast"),
         s("-pix_fmt"),
         s("yuv420p"),
+        s("-g"),
+        s((fps * 2.0) as u32),
+        s("-video_track_timescale"),
+        s("90000"),
+        s("-color_range"),
+        s("tv"),
+        s("-colorspace"),
+        s("bt709"),
+        s("-color_primaries"),
+        s("bt709"),
+        s("-color_trc"),
+        s("bt709"),
     ];
     let aenc = [
         s("-c:a"),
-        s("aac"),
+        s("pcm_s16le"),
         s("-ar"),
         s("48000"),
         s("-ac"),
         s("2"),
-        s("-b:a"),
-        s("192k"),
     ];
+    let afix = "aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo,apad";
     let mut parts = Vec::new();
     let mut done = 0.0;
-    for (idx, (it, inf)) in items.iter().zip(&infos).enumerate() {
+    for (idx, ((it, inf), dur)) in items.iter().zip(&info_of).zip(&seg_durs).enumerate() {
         job.check()?;
+        let dur = *dur;
         let name = it
             .path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        job.status(format!("Elaborazione {}/{}: {name}", idx + 1, items.len()));
-        let part = tmp.join(format!("part_{idx:03}.mp4"));
-        let vf = match ROT[it.rot].2 {
-            "" => scale.clone(),
-            r => format!("{r},{scale}"),
-        };
-        let dur;
+        job.status(tr!(
+            "Preparing {i}/{n}: {name}",
+            i = idx + 1,
+            n = items.len(),
+            name = name
+        ));
+        let part = tmp.join(format!("part_{idx:04}.mov"));
+        // constant frame rate, same range/colours, last frame held if the video track is short
+        let vf = format!(
+            "{},fps={fps},tpad=stop_mode=clone:stop_duration=5,format=yuv420p",
+            fit_chain(it.rot, tw, th)
+        );
         let mut a: Vec<String>;
         if it.image {
-            dur = it.dur;
             a = vec![
                 s("-loop"),
                 s("1"),
-                s("-t"),
-                format!("{dur}"),
+                s("-framerate"),
+                s(fps),
                 s("-i"),
                 p(&it.path),
                 s("-f"),
                 s("lavfi"),
-                s("-t"),
-                format!("{dur}"),
                 s("-i"),
                 s("anullsrc=r=48000:cl=stereo"),
                 s("-map"),
@@ -674,25 +1137,36 @@ fn run_merge(
                 s("1:a:0"),
                 s("-vf"),
                 vf,
+                s("-af"),
+                s(afix),
             ];
-            a.extend(venc.clone());
-            a.extend(aenc.clone());
-            a.extend([s("-shortest"), p(&part)]);
-            job.log(format!("{}: immagine {dur} s", idx + 1));
+            job.log(tr!(
+                "{i}: photo, {d} s",
+                i = idx + 1,
+                d = format!("{dur:.2}")
+            ));
         } else {
             let info = inf.as_ref().unwrap();
-            dur = info.duration;
             if info.audio_streams > 0 {
                 let ai = pick_audio_track(ff, &it.path, info.audio_streams);
                 if vol != Vol::Off {
-                    job.status(format!(
-                        "Analisi volume {}/{}: {name}",
-                        idx + 1,
-                        items.len()
+                    job.status(tr!(
+                        "Measuring volume {i}/{n}: {name}",
+                        i = idx + 1,
+                        n = items.len(),
+                        name = name
                     ));
                 }
                 let (af, note) = audio_filter(ff, &it.path, ai, vol);
-                job.log(format!("{}: {name} — traccia audio {ai}, {note}", idx + 1));
+                job.log(format!(
+                    "{}: {name} — {} {ai}, {note}",
+                    idx + 1,
+                    tr!("audio track")
+                ));
+                let af = match af {
+                    Some(f) => format!("{f},{afix}"),
+                    None => afix.to_string(),
+                };
                 a = vec![
                     s("-i"),
                     p(&it.path),
@@ -702,17 +1176,14 @@ fn run_merge(
                     format!("0:a:{ai}"),
                     s("-vf"),
                     vf,
+                    s("-af"),
+                    af,
                 ];
-                a.extend(venc.clone());
-                if let Some(af) = af {
-                    a.extend([s("-af"), af]);
-                }
-                a.extend(aenc.clone());
-                a.push(p(&part));
             } else {
                 job.log(format!(
-                    "{}: {name} — senza audio (aggiungo silenzio)",
-                    idx + 1
+                    "{}: {name} — {}",
+                    idx + 1,
+                    tr!("no audio (silence added)")
                 ));
                 a = vec![
                     s("-i"),
@@ -727,22 +1198,31 @@ fn run_merge(
                     s("1:a:0"),
                     s("-vf"),
                     vf,
+                    s("-af"),
+                    s(afix),
                 ];
-                a.extend(venc.clone());
-                a.extend(aenc.clone());
-                a.extend([s("-shortest"), p(&part)]);
             }
         }
-        let base = (0.85 * done / total.max(0.01)) as f32;
-        let span = (0.85 * dur / total.max(0.01)) as f32;
+        a.extend(venc.clone());
+        a.extend(aenc.clone());
+        // same exact length for audio and video: no gaps between pieces
+        a.extend([
+            s("-t"),
+            format!("{dur:.6}"),
+            s("-avoid_negative_ts"),
+            s("make_zero"),
+            p(&part),
+        ]);
+        let base = (0.9 * done / total.max(0.01)) as f32;
+        let span = (0.9 * dur / total.max(0.01)) as f32;
         ff.run(&a, job, dur, base, span)
-            .with_context(|| format!("Errore su {name}"))?;
+            .with_context(|| tr!("Error on {name}", name = name))?;
         done += dur;
         parts.push(part);
     }
 
-    job.status("Unione finale…");
-    let list = tmp.join("lista.txt");
+    job.status(tr!("Joining the pieces…"));
+    let list = tmp.join("list.txt");
     let body: String = parts
         .iter()
         .map(|p| {
@@ -755,30 +1235,40 @@ fn run_merge(
         })
         .collect();
     std::fs::write(&list, body)?;
-    // Ricodifica finale: timeline continua anche con parti eterogenee (foto + video)
-    let mut a = vec![s("-f"), s("concat"), s("-safe"), s("0"), s("-i"), p(&list)];
-    a.extend([
+    let a = vec![
+        s("-f"),
+        s("concat"),
+        s("-safe"),
+        s("0"),
+        s("-i"),
+        p(&list),
+        s("-map"),
+        s("0:v:0"),
+        s("-map"),
+        s("0:a:0"),
         s("-c:v"),
-        s("libx264"),
-        s("-crf"),
-        s("18"),
-        s("-preset"),
-        s("fast"),
-        s("-pix_fmt"),
-        s("yuv420p"),
-    ]);
-    a.extend(aenc);
-    a.extend([s("-movflags"), s("+faststart"), p(out)]);
-    ff.run(&a, job, total, 0.85, 0.15)?;
+        s("copy"),
+        s("-c:a"),
+        s("aac"),
+        s("-b:a"),
+        s("192k"),
+        s("-movflags"),
+        s("+faststart"),
+        p(out),
+    ];
+    ff.run(&a, job, total, 0.9, 0.1)?;
     job.add_output(out.to_path_buf());
-    Ok(format!(
-        "Salvato {} ({tw}x{th}, {} elementi)",
-        out.display(),
-        items.len()
+    Ok(tr!(
+        "Saved {f} ({w}×{h}, {n} items, {d})",
+        f = out.display(),
+        w = tw,
+        h = th,
+        n = items.len(),
+        d = fmt_secs(total)
     ))
 }
 
-/// Cancella la cartella temporanea quando esce dallo scope (anche in caso di errore).
+/// Deletes the temporary folder when it goes out of scope (errors included).
 struct TempDir(PathBuf);
 impl Drop for TempDir {
     fn drop(&mut self) {
@@ -790,9 +1280,34 @@ impl Drop for TempDir {
 mod tests {
     use super::*;
 
-    fn media() -> Option<(crate::core::ffmpeg::Ff, std::path::PathBuf)> {
-        let dir = std::path::PathBuf::from(std::env::var("MT_MEDIA").ok()?);
+    fn media() -> Option<(Ff, PathBuf)> {
+        let dir = PathBuf::from(std::env::var("MT_MEDIA").ok()?);
         Some((crate::core::deps::Deps::detect(None).ff()?, dir))
+    }
+
+    #[test]
+    fn move_block_keeps_order() {
+        let mut m = Merge::new(&egui::Context::default());
+        m.add(vec![]);
+        for i in 0..5 {
+            m.items.push(Item {
+                id: i,
+                path: PathBuf::from(format!("{i}.jpg")),
+                image: true,
+                rot: 0,
+                dur: 1.0,
+            });
+        }
+        m.move_block(&[1, 3], 5);
+        assert_eq!(
+            m.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![0, 2, 4, 1, 3]
+        );
+        m.move_block(&[4], 0);
+        assert_eq!(
+            m.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![4, 0, 2, 1, 3]
+        );
     }
 
     #[test]
@@ -801,33 +1316,49 @@ mod tests {
         let job = Job::new(&egui::Context::default());
         let items = vec![
             Item {
+                id: 1,
                 path: d.join("clip.mp4"),
                 image: false,
                 rot: 0,
                 dur: 0.0,
-                selected: false,
             },
             Item {
+                id: 2,
                 path: d.join("photo.png"),
                 image: true,
                 rot: 1,
                 dur: 2.0,
-                selected: false,
             },
             Item {
+                id: 3,
                 path: d.join("vert_noaudio.mp4"),
                 image: false,
                 rot: 0,
                 dur: 0.0,
-                selected: false,
+            },
+            Item {
+                id: 4,
+                path: d.join("photo.png"),
+                image: true,
+                rot: 0,
+                dur: 1.5,
             },
         ];
         let out = d.join("out_merge.mp4");
-        let r = run_merge(&ff, &job, &items, Orient::Auto, Vol::Strong, &out).unwrap();
+        let r = run_merge(
+            &ff,
+            &job,
+            &items,
+            &HashMap::new(),
+            Orient::Auto,
+            Vol::Strong,
+            &out,
+        )
+        .unwrap();
         println!("{r}");
         let i = ff.probe(&out).unwrap();
         assert_eq!((i.width, i.height), (640, 360));
-        assert!((i.duration - 11.0).abs() < 0.3, "durata {}", i.duration);
+        assert!((i.duration - 12.5).abs() < 0.1, "duration {}", i.duration);
         assert_eq!(i.audio_streams, 1);
     }
 }

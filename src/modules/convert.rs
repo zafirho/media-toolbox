@@ -1,4 +1,4 @@
-//! Converti e comprimi: unisce comprimi_video.py e converti_video.py (DivX -> MP4 con restauro).
+//! Convert & compress videos (H.264/H.265), with optional restoration for old DivX/VHS captures.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -7,43 +7,51 @@ use std::sync::{Arc, Mutex};
 use crate::core::ffmpeg::{VIDEO_EXTS, p, s};
 use crate::core::job::{Job, fmt_size};
 use crate::theme;
-use crate::widgets::{FileList, folder_row};
+use crate::tr;
+use crate::widgets::{self, FileList, folder_row};
 
 use super::{Category, Env, Tool};
 
-const PRESETS: [(&str, u32, &str, &str); 4] = [
-    (
-        "Alta qualità",
-        18,
-        "Quasi identico all'originale. Ideale per archivio.",
-        "~20–40%",
-    ),
-    (
-        "Bilanciata",
-        23,
-        "Ottimo equilibrio qualità/dimensione.",
-        "~50–65%",
-    ),
-    (
-        "Compressione alta",
-        28,
-        "Qualità buona, file molto più piccoli.",
-        "~70–80%",
-    ),
-    (
-        "Massima compressione",
-        34,
-        "Accettabile per la visione normale.",
-        "~85–92%",
-    ),
+struct Preset {
+    crf: u32,
+}
+const PRESETS: [Preset; 4] = [
+    Preset { crf: 18 },
+    Preset { crf: 23 },
+    Preset { crf: 28 },
+    Preset { crf: 34 },
 ];
+
+fn preset_text(i: usize) -> (&'static str, &'static str) {
+    match i {
+        0 => (
+            tr!("High quality"),
+            tr!("Almost identical to the original, ideal for archiving. About 20–40% smaller."),
+        ),
+        1 => (
+            tr!("Balanced"),
+            tr!("Good balance between quality and size. About 50–65% smaller."),
+        ),
+        2 => (
+            tr!("Strong compression"),
+            tr!("Good quality, much smaller files. About 70–80% smaller."),
+        ),
+        _ => (
+            tr!("Maximum compression"),
+            tr!("Fine for casual viewing, smallest files. About 85–92% smaller."),
+        ),
+    }
+}
+
 const SPEEDS: [&str; 5] = ["veryfast", "faster", "medium", "slow", "slower"];
-const HEIGHTS: [(u32, &str); 4] = [
-    (0, "Originale"),
-    (1080, "max 1080p"),
-    (720, "max 720p"),
-    (480, "max 480p"),
-];
+const HEIGHTS: [u32; 4] = [0, 1080, 720, 480];
+
+fn height_label(i: usize) -> String {
+    match HEIGHTS[i] {
+        0 => tr!("Keep original").to_string(),
+        h => tr!("At most {h}p", h = h),
+    }
+}
 
 #[derive(Clone, PartialEq)]
 enum St {
@@ -59,7 +67,7 @@ struct Opts {
     crf: u32,
     hevc: bool,
     speed: usize,
-    audio: usize, // 0 copia se possibile, 1 AAC 128k, 2 AAC 192k
+    audio: usize, // 0 copy if possible, 1 AAC 128k, 2 AAC 192k
     deint: bool,
     denoise: bool,
     sharpen: bool,
@@ -83,7 +91,7 @@ pub struct Convert {
 impl Convert {
     pub fn new(ctx: &egui::Context) -> Self {
         Convert {
-            list: FileList::new(VIDEO_EXTS, "video"),
+            list: FileList::new(VIDEO_EXTS, "Videos"),
             o: Opts {
                 crf: 23,
                 hevc: false,
@@ -95,7 +103,7 @@ impl Convert {
                 height: 0,
                 mkv: false,
                 out_dir: None,
-                suffix: "_compresso".into(),
+                suffix: "_compressed".into(),
                 skip_existing: true,
                 trash_originals: false,
             },
@@ -104,6 +112,116 @@ impl Convert {
             job: Job::new(ctx),
             confirm_trash: false,
         }
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        let o = &mut self.o;
+        theme::group(ui, tr!("Quality"), |ui| {
+            for i in 0..PRESETS.len() {
+                let (name, desc) = preset_text(i);
+                ui.horizontal(|ui| {
+                    if ui
+                        .radio(self.preset == Some(i), egui::RichText::new(name).strong())
+                        .clicked()
+                    {
+                        self.preset = Some(i);
+                        o.crf = PRESETS[i].crf;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(30.0);
+                    theme::hint(ui, desc);
+                });
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(tr!("Custom CRF"));
+                if ui
+                    .add(egui::DragValue::new(&mut o.crf).range(0..=51))
+                    .changed()
+                {
+                    self.preset = PRESETS.iter().position(|p| p.crf == o.crf);
+                }
+                theme::hint(
+                    ui,
+                    tr!("0 = lossless · 51 = worst · lower = better and bigger"),
+                );
+            });
+        });
+        ui.add_space(8.0);
+        theme::group(ui, tr!("Format"), |ui| {
+            egui::Grid::new("cv_opts")
+                .num_columns(2)
+                .spacing([16.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label(tr!("Video codec"));
+                    ui.vertical(|ui| {
+                        ui.radio_value(&mut o.hevc, false, tr!("H.264 — plays everywhere"));
+                        ui.radio_value(&mut o.hevc, true, tr!("H.265 — smaller, slower to encode"));
+                    });
+                    ui.end_row();
+                    ui.label(tr!("Encoding speed"));
+                    egui::ComboBox::from_id_salt("cv_speed")
+                        .selected_text(SPEEDS[o.speed])
+                        .show_ui(ui, |ui| {
+                            for (i, sp) in SPEEDS.iter().enumerate() {
+                                ui.selectable_value(&mut o.speed, i, *sp);
+                            }
+                        })
+                        .response
+                        .on_hover_text(tr!("Slower = smaller file at the same quality"));
+                    ui.end_row();
+                    ui.label(tr!("Resolution"));
+                    egui::ComboBox::from_id_salt("cv_h")
+                        .selected_text(height_label(o.height))
+                        .show_ui(ui, |ui| {
+                            for i in 0..HEIGHTS.len() {
+                                ui.selectable_value(&mut o.height, i, height_label(i));
+                            }
+                        });
+                    ui.end_row();
+                    ui.label(tr!("Audio"));
+                    ui.vertical(|ui| {
+                        ui.radio_value(&mut o.audio, 0, tr!("Copy unchanged (when possible)"));
+                        ui.radio_value(&mut o.audio, 1, "AAC 128 kbps");
+                        ui.radio_value(&mut o.audio, 2, "AAC 192 kbps");
+                    });
+                    ui.end_row();
+                    ui.label(tr!("Container"));
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut o.mkv, false, "MP4");
+                        ui.radio_value(&mut o.mkv, true, "MKV");
+                    });
+                    ui.end_row();
+                });
+        });
+        ui.add_space(8.0);
+        theme::group(ui, tr!("Restoration (old videos)"), |ui| {
+            ui.checkbox(
+                &mut o.deint,
+                tr!("Deinterlace — removes the “comb” lines of TV/VHS captures"),
+            );
+            ui.checkbox(
+                &mut o.denoise,
+                tr!("Reduce noise — softens grain and compression noise"),
+            );
+            ui.checkbox(&mut o.sharpen, tr!("Sharpen — slightly crisper details"));
+            ui.horizontal_wrapped(|ui| {
+                let all = o.deint && o.denoise && o.sharpen;
+                if ui.button(if all { tr!("Turn all off") } else { tr!("Turn all on (old DivX/VHS)") })
+                    .on_hover_text(tr!("Enables or disables the three corrections together; when enabling, quality is set to High"))
+                    .clicked()
+                {
+                    o.deint = !all;
+                    o.denoise = !all;
+                    o.sharpen = !all;
+                    if !all {
+                        o.crf = 18;
+                        self.preset = Some(0);
+                    }
+                }
+            });
+        });
     }
 }
 
@@ -115,10 +233,10 @@ fn filters(o: &Opts) -> Vec<String> {
     if o.denoise {
         f.push("hqdn3d=1.5:1.5:6:6".into());
     }
-    if HEIGHTS[o.height].0 > 0 {
+    if HEIGHTS[o.height] > 0 {
         f.push(format!(
             "scale=w=-2:h='min({},ih)':flags=lanczos",
-            HEIGHTS[o.height].0
+            HEIGHTS[o.height]
         ));
     }
     if o.sharpen {
@@ -190,7 +308,7 @@ impl Tool for Convert {
         "convert"
     }
     fn name(&self) -> &'static str {
-        "Converti e comprimi"
+        tr!("Convert & compress")
     }
     fn icon(&self) -> &'static str {
         "⚙"
@@ -199,7 +317,9 @@ impl Tool for Convert {
         Category::Video
     }
     fn description(&self) -> &'static str {
-        "Riduce il peso dei video (H.264/H.265) e converte vecchi AVI/DivX in MP4, con restauro opzionale (deinterlacciamento, riduzione rumore, nitidezza)."
+        tr!(
+            "Makes videos smaller (H.264/H.265) and converts old AVI/DivX files to MP4, with optional restoration: deinterlacing, noise reduction, sharpening."
+        )
     }
     fn busy(&self) -> bool {
         self.job.is_running()
@@ -210,168 +330,77 @@ impl Tool for Convert {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, env: &Env) {
+    fn ui(&mut self, ui: &mut egui::Ui, _env: &Env) {
         let running = self.job.is_running();
-        let o = &mut self.o;
-        theme::section(ui, "Qualità");
-        ui.add_enabled_ui(!running, |ui| {
-            ui.columns(2, |cols| {
-                for (i, (label, crf, desc, saving)) in PRESETS.iter().enumerate() {
-                    theme::card(&mut cols[i % 2], |ui| {
-                        if ui
-                            .radio(self.preset == Some(i), egui::RichText::new(*label).strong())
-                            .clicked()
-                        {
-                            self.preset = Some(i);
-                            o.crf = *crf;
-                        }
-                        theme::hint(ui, desc);
-                        ui.colored_label(theme::SUCCESS, format!("Riduzione stimata: {saving}"));
-                    });
-                    cols[i % 2].add_space(4.0);
-                }
+        let rows = self.rows.lock().unwrap().clone();
+        let list_h = widgets::list_height(ui, 0.5, 260.0);
+        let wide = ui.available_width() >= 860.0;
+        if wide {
+            ui.columns(2, |c| {
+                let (a, b) = c.split_at_mut(1);
+                a[0].add_enabled_ui(!running, |ui| self.settings_ui(ui));
+                Self::files_ui(&mut self.list, &mut b[0], running, &rows, list_h);
             });
-            ui.horizontal(|ui| {
-                ui.label("CRF manuale (0 = senza perdita, 51 = pessimo):");
-                if ui
-                    .add(egui::DragValue::new(&mut o.crf).range(0..=51))
-                    .changed()
-                {
-                    self.preset = PRESETS.iter().position(|p| p.1 == o.crf);
-                }
-            });
-            theme::section(ui, "Opzioni");
-            egui::Grid::new("cv_opts")
-                .num_columns(2)
-                .spacing([14.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Codec");
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut o.hevc, false, "H.264 (compatibile ovunque)");
-                        ui.radio_value(&mut o.hevc, true, "H.265 (più piccolo, più lento)");
-                    });
-                    ui.end_row();
-                    ui.label("Velocità codifica");
-                    egui::ComboBox::from_id_salt("cv_speed")
-                        .selected_text(SPEEDS[o.speed])
-                        .show_ui(ui, |ui| {
-                            for (i, sp) in SPEEDS.iter().enumerate() {
-                                ui.selectable_value(&mut o.speed, i, *sp);
-                            }
-                        });
-                    ui.end_row();
-                    ui.label("Risoluzione");
-                    egui::ComboBox::from_id_salt("cv_h")
-                        .selected_text(HEIGHTS[o.height].1)
-                        .show_ui(ui, |ui| {
-                            for (i, (_, l)) in HEIGHTS.iter().enumerate() {
-                                ui.selectable_value(&mut o.height, i, *l);
-                            }
-                        });
-                    ui.end_row();
-                    ui.label("Audio");
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut o.audio, 0, "Copia (se compatibile)");
-                        ui.radio_value(&mut o.audio, 1, "AAC 128k");
-                        ui.radio_value(&mut o.audio, 2, "AAC 192k");
-                    });
-                    ui.end_row();
-                    ui.label("Contenitore");
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut o.mkv, false, "MP4");
-                        ui.radio_value(&mut o.mkv, true, "MKV");
-                    });
-                    ui.end_row();
-                    ui.label("Restauro");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut o.deint, "Deinterlaccia (yadif)");
-                        ui.checkbox(&mut o.denoise, "Riduci rumore (hqdn3d)");
-                        ui.checkbox(&mut o.sharpen, "Nitidezza (unsharp)");
-                        if ui
-                            .button("Preset «Vecchi DivX»")
-                            .on_hover_text("Le tre correzioni di converti_video.py, CRF 18")
-                            .clicked()
-                        {
-                            o.deint = true;
-                            o.denoise = true;
-                            o.sharpen = true;
-                            o.crf = 18;
-                            self.preset = Some(0);
-                        }
-                    });
-                    ui.end_row();
-                });
-            theme::section(ui, "Destinazione");
-            folder_row(
-                ui,
-                "Cartella:",
-                &mut o.out_dir,
-                "stessa cartella dell'originale",
-            );
-            ui.horizontal(|ui| {
-                ui.label("Suffisso nome:");
-                ui.add(egui::TextEdit::singleline(&mut o.suffix).desired_width(140.0));
-                ui.checkbox(&mut o.skip_existing, "Salta se esiste già");
-                ui.checkbox(
-                    &mut o.trash_originals,
-                    "Sposta gli originali nel Cestino dopo il successo",
+        } else {
+            ui.add_enabled_ui(!running, |ui| self.settings_ui(ui));
+            ui.add_space(8.0);
+            Self::files_ui(&mut self.list, ui, running, &rows, list_h);
+        }
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
+        let running = self.job.is_running();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                folder_row(
+                    ui,
+                    tr!("Save to:"),
+                    &mut self.o.out_dir,
+                    tr!("same folder as each original"),
                 );
             });
         });
-
-        theme::section(ui, "File");
-        self.list.toolbar(ui, !running);
-        let rows = self.rows.lock().unwrap().clone();
-        self.list.list(ui, 220.0, |ui, _, path| {
-            let before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            ui.label(egui::RichText::new(fmt_size(before)).color(theme::SUBTEXT));
-            match rows.get(path).unwrap_or(&St::Wait) {
-                St::Wait => {
-                    ui.label(egui::RichText::new("· in attesa").color(theme::SUBTEXT));
-                }
-                St::Running => {
-                    ui.colored_label(theme::WARNING, "⏳ in corso");
-                }
-                St::Done(after) => {
-                    let pct = if before > 0 {
-                        100.0 * (1.0 - *after as f64 / before as f64)
-                    } else {
-                        0.0
-                    };
-                    ui.colored_label(
-                        theme::SUCCESS,
-                        format!("✔ {} ({:+.0}%)", fmt_size(*after), -pct),
-                    );
-                }
-                St::Skipped(m) => {
-                    ui.label(egui::RichText::new(format!("— {m}")).color(theme::SUBTEXT));
-                }
-                St::Error(e) => {
-                    ui.colored_label(theme::ERROR, "✖ errore").on_hover_text(e);
-                }
-            }
-        });
-
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let can = !running && !self.list.files.is_empty() && env.deps.ff().is_some();
-            if theme::primary(ui, "⚙  Avvia", can) {
-                if self.o.trash_originals {
-                    self.confirm_trash = true;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                ui.label(tr!("Name suffix:"));
+                ui.add(egui::TextEdit::singleline(&mut self.o.suffix).desired_width(140.0));
+                ui.checkbox(&mut self.o.skip_existing, tr!("Skip if it already exists"));
+                ui.checkbox(
+                    &mut self.o.trash_originals,
+                    tr!("Move originals to the Recycle Bin when done"),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reason = if self.list.files.is_empty() {
+                    tr!("Add at least one video")
+                } else if env.deps.ff().is_none() {
+                    tr!("ffmpeg is missing")
                 } else {
-                    self.start(env);
+                    ""
+                };
+                if theme::primary(
+                    ui,
+                    &format!("⚙  {}", tr!("Start")),
+                    !running && reason.is_empty(),
+                    reason,
+                ) {
+                    if self.o.trash_originals {
+                        self.confirm_trash = true;
+                    } else {
+                        self.start(env);
+                    }
                 }
-            }
+            });
         });
         if self.confirm_trash {
-            egui::Window::new("Conferma").collapsible(false).resizable(false).show(env.ctx, |ui| {
-                ui.label("Gli originali convertiti con successo verranno spostati nel Cestino. Continuare?");
+            egui::Window::new(tr!("Confirm")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(env.ctx, |ui| {
+                ui.label(tr!("The originals converted successfully will be moved to the Recycle Bin. Continue?"));
                 ui.horizontal(|ui| {
-                    if ui.button("Sì, procedi").clicked() {
+                    if theme::accent_button(ui, tr!("Yes, continue")).clicked() {
                         self.confirm_trash = false;
                         self.start(env);
                     }
-                    if ui.button("Annulla").clicked() {
+                    if ui.button(tr!("Cancel")).clicked() {
                         self.confirm_trash = false;
                     }
                 });
@@ -382,6 +411,48 @@ impl Tool for Convert {
 }
 
 impl Convert {
+    fn files_ui(
+        list: &mut FileList,
+        ui: &mut egui::Ui,
+        running: bool,
+        rows: &HashMap<PathBuf, St>,
+        h: f32,
+    ) {
+        theme::group(ui, tr!("Videos"), |ui| {
+            list.toolbar(ui, !running);
+            list.list(ui, h, |ui, _, path| {
+                let before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                ui.label(egui::RichText::new(fmt_size(before)).color(theme::subtext()));
+                match rows.get(path).unwrap_or(&St::Wait) {
+                    St::Wait => {
+                        ui.label(egui::RichText::new(tr!("waiting")).color(theme::subtext()));
+                    }
+                    St::Running => {
+                        ui.colored_label(theme::warning(), format!("⏳ {}", tr!("working")));
+                    }
+                    St::Done(after) => {
+                        let pct = if before > 0 {
+                            100.0 * (1.0 - *after as f64 / before as f64)
+                        } else {
+                            0.0
+                        };
+                        ui.colored_label(
+                            theme::success(),
+                            format!("✔ {} ({:+.0}%)", fmt_size(*after), -pct),
+                        );
+                    }
+                    St::Skipped(m) => {
+                        ui.label(egui::RichText::new(format!("— {m}")).color(theme::subtext()));
+                    }
+                    St::Error(e) => {
+                        ui.colored_label(theme::error(), format!("✖ {}", tr!("error")))
+                            .on_hover_text(e);
+                    }
+                }
+            });
+        });
+    }
+
     fn start(&mut self, env: &Env) {
         let Some(ff) = env.deps.ff() else { return };
         let files = self.list.files.clone();
@@ -394,7 +465,7 @@ impl Convert {
                 r.insert(f.clone(), St::Wait);
             }
         }
-        self.job.start("Conversione…", move |job| {
+        self.job.start(tr!("Converting…"), move |job| {
             let n = files.len();
             let (mut ok, mut err, mut saved) = (0, 0, 0i64);
             for (i, f) in files.iter().enumerate() {
@@ -409,15 +480,16 @@ impl Convert {
                 if o.skip_existing && target.exists() {
                     rows.lock()
                         .unwrap()
-                        .insert(f.clone(), St::Skipped("già esistente".into()));
-                    job.log(format!("Saltato (esiste): {}", target.display()));
+                        .insert(f.clone(), St::Skipped(tr!("already exists").into()));
+                    job.log(format!("{} {}", tr!("Skipped (exists):"), target.display()));
                     continue;
                 }
                 let out = crate::core::ffmpeg::sibling(f, &o.suffix, ext, Some(&dir));
                 if out == *f {
-                    rows.lock()
-                        .unwrap()
-                        .insert(f.clone(), St::Skipped("stesso nome dell'originale".into()));
+                    rows.lock().unwrap().insert(
+                        f.clone(),
+                        St::Skipped(tr!("same name as the original").into()),
+                    );
                     continue;
                 }
                 rows.lock().unwrap().insert(f.clone(), St::Running);
@@ -444,7 +516,8 @@ impl Convert {
                         if o.trash_originals {
                             if let Err(e) = trash::delete(f) {
                                 job.log(format!(
-                                    "Impossibile spostare nel Cestino {}: {e}",
+                                    "{} {}: {e}",
+                                    tr!("Cannot move to the Recycle Bin:"),
                                     f.display()
                                 ));
                             }
@@ -455,7 +528,7 @@ impl Convert {
                         rows.lock()
                             .unwrap()
                             .insert(f.clone(), St::Error(msg.clone()));
-                        job.log(format!("ERRORE {}: {msg}", f.display()));
+                        job.log(format!("{} {}: {msg}", tr!("ERROR"), f.display()));
                         if job.cancelled() {
                             return Err(e);
                         }
@@ -464,11 +537,16 @@ impl Convert {
                 }
             }
             let sv = if saved >= 0 {
-                format!("risparmiati {}", fmt_size(saved as u64))
+                tr!("saved {s}", s = fmt_size(saved as u64))
             } else {
-                format!("aumento di {}", fmt_size((-saved) as u64))
+                tr!("grew by {s}", s = fmt_size((-saved) as u64))
             };
-            Ok(format!("{ok} convertiti, {err} errori — {sv}"))
+            Ok(tr!(
+                "{ok} converted, {err} errors — {sv}",
+                ok = ok,
+                err = err,
+                sv = sv
+            ))
         });
     }
 }

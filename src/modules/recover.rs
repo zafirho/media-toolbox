@@ -1,5 +1,5 @@
-//! Diagnosi e recupero di video corrotti (porting di diagnosi_recupero_video.py).
-//! Gli originali non vengono mai modificati: i risultati vanno in <nome>_recupero.
+//! Diagnosis and recovery of corrupted videos. Originals are never modified:
+//! results go into a <name>_recovery folder.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -11,6 +11,7 @@ use crate::core::ffmpeg::{Ff, p, s};
 use crate::core::job::Job;
 use crate::core::proc::tail;
 use crate::theme;
+use crate::tr;
 use crate::widgets::{self, FileList};
 
 use super::{Category, Env, Tool};
@@ -45,11 +46,11 @@ struct BoxInfo {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Esito {
-    Distrutto,
-    Sano,
-    Parziale,
-    Recuperabile,
-    Dubbio,
+    Destroyed,
+    Healthy,
+    Partial,
+    Recoverable,
+    Unclear,
 }
 
 struct Diag {
@@ -71,9 +72,9 @@ fn file_type(head: &[u8]) -> &'static str {
         return "FLV";
     }
     if !head.is_empty() && head.iter().all(|&b| b == 0) {
-        return "intestazione azzerata";
+        return "zeroed header";
     }
-    "sconosciuto"
+    "unknown"
 }
 
 fn zero_fraction(path: &Path, size: u64) -> Result<f64> {
@@ -184,15 +185,30 @@ fn try_decode(ff: &Ff, path: &Path) -> (u64, Vec<String>) {
     (frames, errors)
 }
 
+fn esito_name(e: &Esito) -> &'static str {
+    match e {
+        Esito::Destroyed => tr!("DESTROYED"),
+        Esito::Healthy => tr!("HEALTHY"),
+        Esito::Partial => tr!("PARTIAL"),
+        Esito::Recoverable => tr!("RECOVERABLE"),
+        Esito::Unclear => tr!("UNCLEAR"),
+    }
+}
+
 fn diagnose(ff: &Ff, job: &Job, path: &Path) -> Result<Diag> {
     job.log("=".repeat(60));
     job.log(format!("FILE: {}", path.display()));
     let size = std::fs::metadata(path)?.len();
-    job.log(format!("Dimensione: {:.2} MB", size as f64 / MB as f64));
+    job.log(tr!(
+        "Size: {s} MB",
+        s = format!("{:.2}", size as f64 / MB as f64)
+    ));
     if size == 0 {
-        job.log("ESITO: il file è vuoto (0 byte). Non c'è nulla da recuperare.");
+        job.log(tr!(
+            "RESULT: the file is empty (0 bytes). There is nothing to recover."
+        ));
         return Ok(Diag {
-            esito: Esito::Distrutto,
+            esito: Esito::Destroyed,
             mdat: None,
         });
     }
@@ -200,21 +216,21 @@ fn diagnose(ff: &Ff, job: &Job, path: &Path) -> Result<Diag> {
     let k = File::open(path)?.read(&mut head)?;
     let tipo = file_type(&head[..k]);
     let zeros = zero_fraction(path, size)?;
-    job.log(format!("Tipo (dai primi byte): {tipo}"));
-    job.log(format!(
-        "Byte a zero nel file (campionamento): {:.1}%",
-        zeros * 100.0
+    job.log(tr!("Type (from the first bytes): {t}", t = tipo));
+    job.log(tr!(
+        "Zero bytes in the file (sampled): {z}%",
+        z = format!("{:.1}", zeros * 100.0)
     ));
     let (mut moov, mut moof, mut mdat) = (false, false, None::<BoxInfo>);
     let _ = moof;
     if tipo == "MP4/MOV" {
         let boxes = read_boxes(path, size)?;
-        job.log("Struttura MP4 (box di primo livello):");
+        job.log(tr!("MP4 structure (top-level boxes):"));
         for b in &boxes {
             let note = if b.invalid {
-                " [NON VALIDO: dati illeggibili da qui in poi]"
+                tr!(" [INVALID: unreadable data from here on]")
             } else if b.truncated {
-                " [TRONCATO: dichiara più byte di quelli presenti]"
+                tr!(" [TRUNCATED: declares more bytes than there are]")
             } else {
                 ""
             };
@@ -229,16 +245,16 @@ fn diagnose(ff: &Ff, job: &Job, path: &Path) -> Result<Diag> {
         moof = boxes.iter().any(|b| b.typ == "moof");
         mdat = boxes.iter().find(|b| b.typ == "mdat").cloned();
         if !moov && !moof {
-            job.log("-> Manca l'indice 'moov': tipico di una registrazione interrotta (crash o spegnimento).");
+            job.log(tr!("-> The 'moov' index is missing: typical of a recording that was interrupted (crash or power off)."));
         }
     }
     let probe = ff.probe(path);
     job.log(format!(
         "ffprobe: {}",
         if probe.is_ok() {
-            "legge il file"
+            tr!("reads the file")
         } else {
-            "NON riesce a leggere il file"
+            tr!("CANNOT read the file")
         }
     ));
     let (mut frames, mut errors) = (0, vec![]);
@@ -248,9 +264,10 @@ fn diagnose(ff: &Ff, job: &Job, path: &Path) -> Result<Diag> {
             info.video_codec, info.width, info.height, info.fps, info.duration
         ));
         (frames, errors) = try_decode(ff, path);
-        job.log(format!(
-            "Decodifica di prova: {frames} fotogrammi, {} messaggi di errore",
-            errors.len()
+        job.log(tr!(
+            "Test decode: {f} frames, {e} error messages",
+            f = frames,
+            e = errors.len()
         ));
         for e in errors.iter().take(5) {
             job.log(format!("   - {}", e.chars().take(150).collect::<String>()));
@@ -261,35 +278,45 @@ fn diagnose(ff: &Ff, job: &Job, path: &Path) -> Result<Diag> {
     let playable = probe.is_ok() && frames > 0;
     let (esito, msg) = if zeros > 0.97 {
         (
-            Esito::Distrutto,
-            "il file è quasi tutto zeri: i dati video non ci sono più. Recupero praticamente impossibile.",
+            Esito::Destroyed,
+            tr!(
+                "the file is almost all zeros: the video data is gone. Recovery is practically impossible."
+            ),
         )
     } else if playable && errors.is_empty() {
         (
-            Esito::Sano,
-            "si legge e decodifica senza errori. Non è corrotto (il problema è altrove, es. il lettore).",
+            Esito::Healthy,
+            tr!(
+                "it reads and decodes without errors. It is not corrupted (the problem is elsewhere, e.g. the player)."
+            ),
         )
     } else if playable {
         (
-            Esito::Parziale,
-            "si legge ma con errori: probabilmente recuperabile in parte.",
+            Esito::Partial,
+            tr!("it reads but with errors: probably partly recoverable."),
         )
     } else if mdat.is_some() && !moov && zeros < 0.9 {
         (
-            Esito::Recuperabile,
-            "mancano gli indici ma i dati video ci sono: recuperabile con la ricostruzione (carving).",
+            Esito::Recoverable,
+            tr!(
+                "the index is missing but the video data is there: recoverable by rebuilding the frames (carving)."
+            ),
         )
-    } else if tipo == "sconosciuto" || tipo == "intestazione azzerata" {
+    } else if tipo == "unknown" || tipo == "zeroed header" {
         (
-            Esito::Dubbio,
-            "intestazione illeggibile: provo comunque, ma le possibilità sono basse.",
+            Esito::Unclear,
+            tr!("unreadable header: trying anyway, but the chances are low."),
         )
     } else {
-        (Esito::Dubbio, "non è chiaro: provo i tentativi automatici.")
+        (
+            Esito::Unclear,
+            tr!("not clear: trying the automatic attempts."),
+        )
     };
     job.log(format!(
-        "\nESITO: {} - {msg}",
-        format!("{esito:?}").to_uppercase()
+        "\n{}: {} - {msg}",
+        tr!("RESULT"),
+        esito_name(&esito)
     ));
     Ok(Diag { esito, mdat })
 }
@@ -297,7 +324,7 @@ fn diagnose(ff: &Ff, job: &Job, path: &Path) -> Result<Diag> {
 // ─── Recupero 1: copia tollerante ───────────────────────────────────
 
 fn remux_tolerant(ff: &Ff, path: &Path, dir: &Path) -> Option<PathBuf> {
-    let out = dir.join("tentativo1_remux.mkv");
+    let out = dir.join("attempt1_remux.mkv");
     let args = vec![
         s("-y"),
         s("-v"),
@@ -422,7 +449,7 @@ fn params_from_reference(ff: &Ff, refp: &Path, codec: Codec) -> Vec<Vec<u8>> {
         Codec::H264 => "h264_mp4toannexb",
         Codec::Hevc => "hevc_mp4toannexb",
     };
-    let tmp = std::env::temp_dir().join("mediatoolbox_rif_parametri.bin");
+    let tmp = std::env::temp_dir().join("mediatoolbox_ref_params.bin");
     let args = vec![
         s("-y"),
         s("-v"),
@@ -493,7 +520,7 @@ fn carving(
     fps: f64,
 ) -> Result<Option<PathBuf>> {
     let Some(mdat) = &d.mdat else {
-        job.log("   carving: nessun blocco 'mdat' trovato, salto.");
+        job.log(tr!("   carving: no 'mdat' block found, skipping."));
         return Ok(None);
     };
     let f = File::open(path)?;
@@ -510,19 +537,21 @@ fn carving(
     let a = extract_nals(&m, start, probe_end, Codec::H264, Some(400), None).len();
     let b = extract_nals(&m, start, probe_end, Codec::Hevc, Some(400), None).len();
     let codec = if b > a { Codec::Hevc } else { Codec::H264 };
-    job.log(format!(
-        "   carving: codec più plausibile {} (NAL riconosciuti all'inizio: h264={a}, hevc={b})",
-        codec.name().to_uppercase()
+    job.log(tr!(
+        "   carving: most likely codec {c} (NAL units recognised at the start: h264={a}, hevc={b})",
+        c = codec.name().to_uppercase(),
+        a = a,
+        b = b
     ));
     if a.max(b) < 3 {
-        job.log("   carving: nei dati non si riconoscono fotogrammi H.264/HEVC. Formato diverso o dati distrutti.");
+        job.log(tr!("   carving: no H.264/HEVC frames recognised in the data. Different format or destroyed data."));
         return Ok(None);
     }
     let nals = extract_nals(&m, start, end, codec, None, Some(job));
     job.check()?;
-    job.log(format!(
-        "   carving: trovate {} unità video in tutto il file",
-        nals.len()
+    job.log(tr!(
+        "   carving: found {n} video units in the whole file",
+        n = nals.len()
     ));
     let param_types: &[u8] = match codec {
         Codec::H264 => &[7, 8],
@@ -536,20 +565,22 @@ fn carving(
     let mut extra = Vec::new();
     if !in_band {
         let Some(r) = reference else {
-            job.log("   carving: i parametri del codec non sono nel file. Serve un video di riferimento registrato con le stesse impostazioni.");
+            job.log(tr!("   carving: the codec parameters are not in the file. A reference video recorded with the same settings is needed."));
             return Ok(None);
         };
         extra = params_from_reference(ff, r, codec);
         if extra.is_empty() {
-            job.log("   carving: non riesco a leggere i parametri dal file di riferimento (codec diverso?).");
+            job.log(tr!(
+                "   carving: cannot read the parameters from the reference file (different codec?)."
+            ));
             return Ok(None);
         }
-        job.log(format!(
-            "   carving: parametri del codec presi dal file di riferimento ({} blocchi)",
-            extra.len()
+        job.log(tr!(
+            "   carving: codec parameters taken from the reference file ({n} blocks)",
+            n = extra.len()
         ));
     }
-    let raw = dir.join(format!("tentativo2_{}.bin", codec.name()));
+    let raw = dir.join(format!("attempt2_{}.bin", codec.name()));
     let sc = [0u8, 0, 0, 1];
     let mut written = 0;
     let mut started = false;
@@ -579,12 +610,12 @@ fn carving(
         }
     }
     if written == 0 {
-        job.log(
-            "   carving: nessun fotogramma utilizzabile (manca un fotogramma chiave iniziale).",
-        );
+        job.log(tr!(
+            "   carving: no usable frame (the first key frame is missing)."
+        ));
         return Ok(None);
     }
-    let out = dir.join("tentativo2_recuperato.mp4");
+    let out = dir.join("attempt2_recovered.mp4");
     let args = vec![
         s("-y"),
         s("-v"),
@@ -608,8 +639,10 @@ fn carving(
         return Ok(None);
     }
     let frames = try_decode(ff, &out).0;
-    job.log(format!(
-        "   carving: ricostruiti {frames} fotogrammi a {fps} fps (senza audio)"
+    job.log(tr!(
+        "   carving: rebuilt {f} frames at {fps} fps (no audio)",
+        f = frames,
+        fps = fps
     ));
     Ok(if frames > 0 { Some(out) } else { None })
 }
@@ -623,30 +656,32 @@ fn repair(
     fps: f64,
 ) -> Result<Option<PathBuf>> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let dir = path.with_file_name(format!("{stem}_recupero"));
+    let dir = path.with_file_name(format!("{stem}_recovery"));
     std::fs::create_dir_all(&dir)?;
-    job.log(format!(
-        "\n>>> Tentativi di recupero (risultati in: {})",
-        dir.display()
+    job.log(tr!(
+        "\n>>> Recovery attempts (results in: {d})",
+        d = dir.display()
     ));
-    job.log(" 1) copia tollerante agli errori in MKV…");
+    job.log(tr!(" 1) error-tolerant copy into MKV…"));
     if let Some(o) = remux_tolerant(ff, path, &dir) {
-        job.log(format!("    RIUSCITO: {}", o.display()));
+        job.log(tr!("    SUCCESS: {f}", f = o.display()));
         return Ok(Some(o));
     }
-    job.log("    non riuscito.");
-    job.log(" 2) ricostruzione dei fotogrammi dai dati grezzi (carving)…");
-    if d.esito == Esito::Distrutto {
-        job.log("    salto: il file è praticamente vuoto.");
+    job.log(tr!("    failed."));
+    job.log(tr!(
+        " 2) rebuilding the frames from the raw data (carving)…"
+    ));
+    if d.esito == Esito::Destroyed {
+        job.log(tr!("    skipped: the file is practically empty."));
         return Ok(None);
     }
     let r = carving(ff, job, path, d, &dir, reference, fps)?;
     match &r {
-        Some(o) => job.log(format!(
-            "    RIUSCITO: {}. Se i colori risultano sballati usa «Diagnosi e fix colori».",
-            o.display()
+        Some(o) => job.log(tr!(
+            "    SUCCESS: {f}. If the colours look wrong use “Colour check & fix”.",
+            f = o.display()
         )),
-        None => job.log("    non riuscito."),
+        None => job.log(tr!("    failed.")),
     }
     Ok(r)
 }
@@ -662,7 +697,7 @@ pub struct Recover {
 impl Recover {
     pub fn new(ctx: &egui::Context) -> Self {
         Recover {
-            list: FileList::new(&[], "file"),
+            list: FileList::new(&[], "Files"),
             reference: None,
             fps: 30.0,
             repair: true,
@@ -676,7 +711,7 @@ impl Tool for Recover {
         "recover"
     }
     fn name(&self) -> &'static str {
-        "Recupera video corrotti"
+        tr!("Repair broken videos")
     }
     fn icon(&self) -> &'static str {
         "🩹"
@@ -685,7 +720,9 @@ impl Tool for Recover {
         Category::Video
     }
     fn description(&self) -> &'static str {
-        "Capisce se un video rotto è recuperabile (struttura MP4, zeri, decodifica di prova) e prova a recuperarlo: copia tollerante o ricostruzione dei fotogrammi dai dati grezzi. Non modifica gli originali."
+        tr!(
+            "Finds out whether a broken video can be saved (MP4 structure, zeroed data, test decode) and tries to recover it: tolerant copy or rebuilding the frames from the raw data. Originals are never modified."
+        )
     }
     fn busy(&self) -> bool {
         self.job.is_running()
@@ -694,73 +731,101 @@ impl Tool for Recover {
         self.list.add(paths);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, env: &Env) {
+    fn ui(&mut self, ui: &mut egui::Ui, _env: &Env) {
         let running = self.job.is_running();
-        self.list.toolbar(ui, !running);
-        self.list.list(ui, 140.0, |_, _, _| {});
-        theme::section(ui, "Opzioni");
-        ui.add_enabled_ui(!running, |ui| {
-            ui.checkbox(&mut self.repair, "Prova anche a recuperare (altrimenti solo diagnosi)");
-            widgets::file_row(ui, "Video di riferimento:", &mut self.reference, "Video", crate::core::ffmpeg::VIDEO_EXTS);
-            theme::hint(ui, "Un video che si riproduce, registrato con le STESSE impostazioni (programma, codec, risoluzione). Serve solo se nel file rotto mancano i parametri del codec (tipico di un crash).");
-            ui.horizontal(|ui| {
-                ui.label("Fotogrammi al secondo per la ricostruzione:");
-                ui.add(egui::DragValue::new(&mut self.fps).range(1.0..=240.0));
+        widgets::two_columns(
+            ui,
+            |ui| {
+                theme::group(ui, tr!("Broken files"), |ui| {
+                    self.list.toolbar(ui, !running);
+                    self.list
+                        .list(ui, widgets::list_height(ui, 0.35, 180.0), |_, _, _| {});
+                });
+            },
+            |ui| {
+                theme::group(ui, tr!("Options"), |ui| {
+                    ui.add_enabled_ui(!running, |ui| {
+                        ui.checkbox(&mut self.repair, tr!("Also try to recover (otherwise diagnosis only)"));
+                        ui.add_space(6.0);
+                        widgets::file_row(ui, tr!("Reference video:"), &mut self.reference, tr!("Videos"), crate::core::ffmpeg::VIDEO_EXTS);
+                        theme::hint(ui, tr!("A video that plays, recorded with the SAME settings (same app/camera, codec, resolution). Needed only when the broken file lacks the codec parameters (typical after a crash)."));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(tr!("Frames per second for rebuilding:"));
+                            ui.add(egui::DragValue::new(&mut self.fps).range(1.0..=240.0));
+                        });
+                    });
+                });
+            },
+        );
+        theme::hint(
+            ui,
+            tr!("The full report appears in the log at the bottom (click “Log” to open it)."),
+        );
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
+        let running = self.job.is_running();
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reason = if env.deps.ff().is_none() {
+                    tr!("ffmpeg is missing")
+                } else if self.list.files.is_empty() {
+                    tr!("Add at least one file")
+                } else {
+                    ""
+                };
+                let label = if self.repair {
+                    format!("🩹  {}", tr!("Diagnose and recover"))
+                } else {
+                    format!("🔬  {}", tr!("Diagnose only"))
+                };
+                if theme::primary(ui, &label, !running && reason.is_empty(), reason) {
+                    let (ff, files, r, fps, rep) = (
+                        env.deps.ff().unwrap(),
+                        self.list.files.clone(),
+                        self.reference.clone(),
+                        self.fps,
+                        self.repair,
+                    );
+                    self.job.start(tr!("Diagnosis…"), move |job| {
+                        let mut summary = Vec::new();
+                        for (i, f) in files.iter().enumerate() {
+                            job.check()?;
+                            job.status(format!(
+                                "[{}/{}] {}",
+                                i + 1,
+                                files.len(),
+                                f.file_name().unwrap_or_default().to_string_lossy()
+                            ));
+                            job.progress(i as f32 / files.len() as f32);
+                            let d = diagnose(&ff, job, f)?;
+                            let mut rec = None;
+                            if rep && d.esito != Esito::Healthy {
+                                rec = repair(&ff, job, f, &d, r.as_deref(), fps)?;
+                                if let Some(o) = &rec {
+                                    job.add_output(o.clone());
+                                }
+                            }
+                            summary.push(format!(
+                                "{}: {}{}",
+                                f.file_name().unwrap_or_default().to_string_lossy(),
+                                esito_name(&d.esito),
+                                rec.map(|o| format!(" -> {} {}", tr!("recovered:"), o.display()))
+                                    .unwrap_or_default()
+                            ));
+                        }
+                        job.log(format!(
+                            "\n{}\n{}\n  {}",
+                            "=".repeat(60),
+                            tr!("SUMMARY"),
+                            summary.join("\n  ")
+                        ));
+                        Ok(summary.join(" · "))
+                    });
+                }
             });
         });
-        ui.add_space(8.0);
-        let can = !running && !self.list.files.is_empty() && env.deps.ff().is_some();
-        if theme::primary(
-            ui,
-            if self.repair {
-                "🩹  Diagnosi e recupero"
-            } else {
-                "🔬  Solo diagnosi"
-            },
-            can,
-        ) {
-            let (ff, files, r, fps, rep) = (
-                env.deps.ff().unwrap(),
-                self.list.files.clone(),
-                self.reference.clone(),
-                self.fps,
-                self.repair,
-            );
-            self.job.start("Diagnosi…", move |job| {
-                let mut summary = Vec::new();
-                for (i, f) in files.iter().enumerate() {
-                    job.check()?;
-                    job.status(format!(
-                        "[{}/{}] {}",
-                        i + 1,
-                        files.len(),
-                        f.file_name().unwrap_or_default().to_string_lossy()
-                    ));
-                    job.progress(i as f32 / files.len() as f32);
-                    let d = diagnose(&ff, job, f)?;
-                    let mut rec = None;
-                    if rep && d.esito != Esito::Sano {
-                        rec = repair(&ff, job, f, &d, r.as_deref(), fps)?;
-                        if let Some(o) = &rec {
-                            job.add_output(o.clone());
-                        }
-                    }
-                    summary.push(format!(
-                        "{}: {:?}{}",
-                        f.file_name().unwrap_or_default().to_string_lossy(),
-                        d.esito,
-                        rec.map(|o| format!(" -> recuperato: {}", o.display()))
-                            .unwrap_or_default()
-                    ));
-                }
-                job.log(format!(
-                    "\n{}\nRIEPILOGO\n  {}",
-                    "=".repeat(60),
-                    summary.join("\n  ")
-                ));
-                Ok(summary.join(" · "))
-            });
-        }
         self.job.ui(ui);
     }
 }
@@ -812,7 +877,7 @@ mod tests {
         std::fs::write(&broken, &bytes).unwrap();
         let job = Job::new(&egui::Context::default());
         let diag = diagnose(&ff, &job, &broken).unwrap();
-        assert_eq!(diag.esito, Esito::Recuperabile);
+        assert_eq!(diag.esito, Esito::Recoverable);
         // senza parametri in banda serve il riferimento
         let out = repair(&ff, &job, &broken, &diag, Some(&d.join("clip.mp4")), 25.0).unwrap();
         let out = out.expect("recupero fallito");

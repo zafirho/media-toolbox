@@ -3,6 +3,7 @@
 
 mod app;
 mod core;
+mod i18n;
 mod modules;
 mod theme;
 mod widgets;
@@ -17,9 +18,10 @@ fn install_panic_hook() {
         if std::thread::current().name() == Some("main") {
             let _ = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
-                .set_title("Media Toolbox - errore")
+                .set_title("Media Toolbox")
                 .set_description(format!(
-                    "Si e' verificato un errore imprevisto.\nDettagli salvati in:\n{}\n\n{}",
+                    "{}\n{}\n\n{}",
+                    tr!("An unexpected error occurred. Details saved in:"),
                     log.display(),
                     info
                 ))

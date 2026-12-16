@@ -1,4 +1,4 @@
-//! Estrazione dei fotogrammi nitidi (porting di sharp_frame_extractor.py, senza OpenCV).
+//! Extracts only the sharp frames of a video as JPG (variance of the Laplacian).
 
 use std::path::{Path, PathBuf};
 
@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use crate::core::ffmpeg::{VIDEO_EXTS, p, read_exact_or_eof, s};
 use crate::core::job::Job;
 use crate::theme;
+use crate::tr;
 use crate::widgets::{self, FileList};
 
 use super::{Category, Env, Tool};
@@ -59,7 +60,7 @@ pub struct SharpFrames {
 impl SharpFrames {
     pub fn new(ctx: &egui::Context) -> Self {
         SharpFrames {
-            list: FileList::new(VIDEO_EXTS, "video"),
+            list: FileList::new(VIDEO_EXTS, "Videos"),
             out_dir: None,
             threshold: 100.0,
             per_sec: 2,
@@ -75,7 +76,7 @@ impl Tool for SharpFrames {
         "sharp_frames"
     }
     fn name(&self) -> &'static str {
-        "Estrai fotogrammi nitidi"
+        tr!("Extract sharp frames")
     }
     fn icon(&self) -> &'static str {
         "📸"
@@ -84,7 +85,9 @@ impl Tool for SharpFrames {
         Category::Video
     }
     fn description(&self) -> &'static str {
-        "Salva come JPG solo i fotogrammi nitidi di un video (varianza del Laplaciano), oppure il più nitido ogni pochi secondi."
+        tr!(
+            "Saves as JPG only the sharp frames of a video, or the sharpest one every few seconds. Handy to get photos out of a video."
+        )
     }
     fn busy(&self) -> bool {
         self.job.is_running()
@@ -93,150 +96,199 @@ impl Tool for SharpFrames {
         self.list.add(paths);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, env: &Env) {
+    fn ui(&mut self, ui: &mut egui::Ui, _env: &Env) {
         let running = self.job.is_running();
-        self.list.toolbar(ui, !running);
-        self.list.list(ui, 110.0, |_, _, _| {});
-        theme::section(ui, "Parametri");
-        ui.add_enabled_ui(!running, |ui| {
-            egui::Grid::new("sf").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
-                ui.label("Fotogrammi esaminati al secondo");
-                ui.add(egui::Slider::new(&mut self.per_sec, 1..=30));
-                ui.end_row();
-                ui.label("Modalità");
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.best_only, false, "Tutti quelli sopra la soglia");
-                    ui.radio_value(&mut self.best_only, true, "Solo il più nitido ogni");
-                    ui.add_enabled(self.best_only, egui::DragValue::new(&mut self.window).range(0.5..=60.0).speed(0.5).suffix(" s"));
+        widgets::two_columns(
+            ui,
+            |ui| {
+                theme::group(ui, tr!("Videos"), |ui| {
+                    self.list.toolbar(ui, !running);
+                    self.list
+                        .list(ui, widgets::list_height(ui, 0.35, 180.0), |_, _, _| {});
                 });
-                ui.end_row();
-                ui.label("Soglia nitidezza");
-                ui.add(egui::Slider::new(&mut self.threshold, 0.0..=500.0).step_by(5.0)).on_hover_text("Più alta = più selettivo. Il valore di ogni fotogramma finisce nel nome del file.");
-                ui.end_row();
+            },
+            |ui| {
+                theme::group(ui, tr!("Settings"), |ui| {
+                    ui.add_enabled_ui(!running, |ui| {
+                        egui::Grid::new("sf").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                            ui.label(tr!("Frames checked per second"));
+                            ui.add(egui::Slider::new(&mut self.per_sec, 1..=30));
+                            ui.end_row();
+                            ui.label(tr!("Mode"));
+                            ui.vertical(|ui| {
+                                ui.radio_value(&mut self.best_only, false, tr!("Every frame above the threshold"));
+                                ui.horizontal(|ui| {
+                                    ui.radio_value(&mut self.best_only, true, tr!("Only the sharpest every"));
+                                    ui.add_enabled(self.best_only, egui::DragValue::new(&mut self.window).range(0.5..=60.0).speed(0.5).suffix(" s"));
+                                });
+                            });
+                            ui.end_row();
+                            ui.label(tr!("Sharpness threshold")).on_hover_text(tr!("Higher = more selective. Each file name contains its sharpness value, so you can tune it."));
+                            ui.add(egui::Slider::new(&mut self.threshold, 0.0..=500.0).step_by(5.0));
+                            ui.end_row();
+                        });
+                    });
+                });
+            },
+        );
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
+        let running = self.job.is_running();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                widgets::folder_row(
+                    ui,
+                    tr!("Save to:"),
+                    &mut self.out_dir,
+                    tr!("next to each video (a “_frames” folder)"),
+                );
             });
-            widgets::folder_row(ui, "Cartella di uscita:", &mut self.out_dir, "accanto al video");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reason = if env.deps.ff().is_none() {
+                    tr!("ffmpeg is missing")
+                } else if self.list.files.is_empty() {
+                    tr!("Add at least one video")
+                } else {
+                    ""
+                };
+                if theme::primary(
+                    ui,
+                    &format!("📸  {}", tr!("Extract")),
+                    !running && reason.is_empty(),
+                    reason,
+                ) {
+                    self.start(env);
+                }
+            });
         });
-        ui.add_space(8.0);
-        let can = !running && !self.list.files.is_empty() && env.deps.ff().is_some();
-        if theme::primary(ui, "📸  Elabora", can) {
-            let (ff, files, out_dir) = (
-                env.deps.ff().unwrap(),
-                self.list.files.clone(),
-                self.out_dir.clone(),
-            );
-            let (thr, per_sec, best, window) =
-                (self.threshold, self.per_sec, self.best_only, self.window);
-            self.job.start("Estrazione…", move |job| {
-                let mut tot_saved = 0;
-                let nf = files.len();
-                for (fi, video) in files.iter().enumerate() {
-                    job.check()?;
-                    let info = ff.probe(video)?;
-                    let (w, h) = (info.width as usize, info.height as usize);
-                    let step = ((info.fps / per_sec as f64) as usize).max(1);
-                    let stem = video
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let base = out_dir
-                        .clone()
-                        .unwrap_or_else(|| video.parent().unwrap().to_path_buf());
-                    let folder = base.join(format!("{stem}_frames"));
-                    std::fs::create_dir_all(&folder)?;
-                    let total = ((info.duration * info.fps) as usize / step).max(1);
-                    let args = vec![
-                        s("-i"),
-                        p(video),
-                        s("-map"),
-                        s("0:v:0"),
-                        s("-vf"),
-                        format!("select='not(mod(n,{step}))'"),
-                        s("-fps_mode"),
-                        s("vfr"),
-                        s("-f"),
-                        s("rawvideo"),
-                        s("-pix_fmt"),
-                        s("rgb24"),
-                        s("-"),
-                    ];
-                    let mut child = ff.spawn_reader(&args)?;
-                    let mut rd = child
-                        .stdout
-                        .take()
-                        .ok_or_else(|| anyhow!("nessuna uscita da ffmpeg"))?;
-                    let mut buf = vec![0u8; w * h * 3];
-                    let (mut k, mut saved) = (0usize, 0);
-                    let mut best_in: Option<(f64, usize, Vec<u8>)> = None;
-                    let mut win_idx = 0usize;
-                    let flush = |b: &mut Option<(f64, usize, Vec<u8>)>,
-                                 saved: &mut i32|
-                     -> Result<()> {
-                        if let Some((sh, fr, data)) = b.take() {
-                            if sh >= thr {
-                                let t = fr as f64 / info.fps;
-                                save_jpg(
-                                    &folder
-                                        .join(format!("frame_{fr:06}_t{t:.2}s_sharp{sh:.1}.jpg")),
-                                    &data,
-                                    w,
-                                    h,
-                                )?;
-                                *saved += 1;
-                            }
-                        }
-                        Ok(())
-                    };
-                    loop {
-                        if job.cancelled() {
-                            let _ = child.kill();
-                            job.check()?;
-                        }
-                        if !read_exact_or_eof(&mut rd, &mut buf)? {
-                            break;
-                        }
-                        let frame = k * step;
-                        let sh = sharpness(&buf, w, h);
-                        if best {
-                            let wi = (frame as f64 / info.fps / window) as usize;
-                            if wi != win_idx {
-                                flush(&mut best_in, &mut saved)?;
-                                win_idx = wi;
-                            }
-                            if best_in.as_ref().is_none_or(|b| sh > b.0) {
-                                best_in = Some((sh, frame, buf.clone()));
-                            }
-                        } else if sh >= thr {
-                            let t = frame as f64 / info.fps;
+        self.job.ui(ui);
+    }
+}
+
+impl SharpFrames {
+    fn start(&mut self, env: &Env) {
+        let (ff, files, out_dir) = (
+            env.deps.ff().unwrap(),
+            self.list.files.clone(),
+            self.out_dir.clone(),
+        );
+        let (thr, per_sec, best, window) =
+            (self.threshold, self.per_sec, self.best_only, self.window);
+        self.job.start(tr!("Extracting…"), move |job| {
+            let mut tot_saved = 0;
+            let nf = files.len();
+            for (fi, video) in files.iter().enumerate() {
+                job.check()?;
+                let info = ff.probe(video)?;
+                let (w, h) = (info.width as usize, info.height as usize);
+                let step = ((info.fps / per_sec as f64) as usize).max(1);
+                let stem = video
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let base = out_dir
+                    .clone()
+                    .unwrap_or_else(|| video.parent().unwrap().to_path_buf());
+                let folder = base.join(format!("{stem}_frames"));
+                std::fs::create_dir_all(&folder)?;
+                let total = ((info.duration * info.fps) as usize / step).max(1);
+                let args = vec![
+                    s("-i"),
+                    p(video),
+                    s("-map"),
+                    s("0:v:0"),
+                    s("-vf"),
+                    format!("select='not(mod(n,{step}))'"),
+                    s("-fps_mode"),
+                    s("vfr"),
+                    s("-f"),
+                    s("rawvideo"),
+                    s("-pix_fmt"),
+                    s("rgb24"),
+                    s("-"),
+                ];
+                let mut child = ff.spawn_reader(&args)?;
+                let mut rd = child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| anyhow!("ffmpeg: no output"))?;
+                let mut buf = vec![0u8; w * h * 3];
+                let (mut k, mut saved) = (0usize, 0i32);
+                let mut best_in: Option<(f64, usize, Vec<u8>)> = None;
+                let mut win_idx = 0usize;
+                let flush = |b: &mut Option<(f64, usize, Vec<u8>)>,
+                             saved: &mut i32|
+                 -> Result<()> {
+                    if let Some((sh, fr, data)) = b.take() {
+                        if sh >= thr {
+                            let t = fr as f64 / info.fps;
                             save_jpg(
-                                &folder.join(format!("frame_{frame:06}_t{t:.2}s_sharp{sh:.1}.jpg")),
-                                &buf,
+                                &folder.join(format!("frame_{fr:06}_t{t:.2}s_sharp{sh:.1}.jpg")),
+                                &data,
                                 w,
                                 h,
                             )?;
-                            saved += 1;
-                        }
-                        k += 1;
-                        if k % 10 == 0 {
-                            job.progress(
-                                (fi as f32 + (k as f32 / total as f32).min(1.0)) / nf as f32,
-                            );
-                            job.status(format!("{stem}: {k}/{total} esaminati, {saved} salvati"));
+                            *saved += 1;
                         }
                     }
-                    flush(&mut best_in, &mut saved)?;
-                    let _ = child.wait();
-                    job.log(format!(
-                        "{stem}: {saved} fotogrammi nitidi in {}",
-                        folder.display()
-                    ));
-                    job.add_output(folder);
-                    tot_saved += saved;
+                    Ok(())
+                };
+                loop {
+                    if job.cancelled() {
+                        let _ = child.kill();
+                        job.check()?;
+                    }
+                    if !read_exact_or_eof(&mut rd, &mut buf)? {
+                        break;
+                    }
+                    let frame = k * step;
+                    let sh = sharpness(&buf, w, h);
+                    if best {
+                        let wi = (frame as f64 / info.fps / window) as usize;
+                        if wi != win_idx {
+                            flush(&mut best_in, &mut saved)?;
+                            win_idx = wi;
+                        }
+                        if best_in.as_ref().is_none_or(|b| sh > b.0) {
+                            best_in = Some((sh, frame, buf.clone()));
+                        }
+                    } else if sh >= thr {
+                        let t = frame as f64 / info.fps;
+                        save_jpg(
+                            &folder.join(format!("frame_{frame:06}_t{t:.2}s_sharp{sh:.1}.jpg")),
+                            &buf,
+                            w,
+                            h,
+                        )?;
+                        saved += 1;
+                    }
+                    k += 1;
+                    if k % 10 == 0 {
+                        job.progress((fi as f32 + (k as f32 / total as f32).min(1.0)) / nf as f32);
+                        job.status(tr!(
+                            "{name}: {k}/{t} checked, {s} saved",
+                            name = stem,
+                            k = k,
+                            t = total,
+                            s = saved
+                        ));
+                    }
                 }
-                Ok(format!("Fotogrammi salvati: {tot_saved}"))
-            });
-        }
-        self.job.ui(ui);
+                flush(&mut best_in, &mut saved)?;
+                let _ = child.wait();
+                job.log(tr!(
+                    "{name}: {s} sharp frames in {d}",
+                    name = stem,
+                    s = saved,
+                    d = folder.display()
+                ));
+                job.add_output(folder);
+                tot_saved += saved;
+            }
+            Ok(tr!("Frames saved: {n}", n = tot_saved))
+        });
     }
 }
 

@@ -73,13 +73,14 @@ impl Ff {
         let (ok, out, err) = run_capture(&self.ffprobe, &args)?;
         if !ok {
             bail!(
-                "ffprobe non riesce a leggere {}:\n{}",
+                "{} {}:\n{}",
+                crate::tr!("ffprobe cannot read"),
                 path.display(),
                 tail(&err, 5)
             );
         }
         let v: serde_json::Value =
-            serde_json::from_slice(&out).context("risposta di ffprobe non valida")?;
+            serde_json::from_slice(&out).context(crate::tr!("invalid ffprobe output"))?;
         let mut info = MediaInfo::default();
         let streams = v["streams"].as_array().cloned().unwrap_or_default();
         for st in &streams {
@@ -194,7 +195,7 @@ impl Ff {
         }
         let mut child = cmd
             .spawn()
-            .map_err(|e| anyhow!("Impossibile avviare ffmpeg: {e}"))?;
+            .map_err(|e| anyhow!("{}: {e}", crate::tr!("Cannot start ffmpeg")))?;
         let err = drain_stderr(&mut child);
         let out = child.stdout.take().unwrap();
         for line in BufReader::new(out).lines() {
@@ -202,7 +203,7 @@ impl Ff {
             if job.cancelled() {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("Annullato.");
+                bail!(crate::tr!("Cancelled."));
             }
             if let Some(v) = line
                 .strip_prefix("out_time_us=")
@@ -220,10 +221,14 @@ impl Ff {
         let status = child.wait()?;
         let err = err.join().unwrap_or_default();
         if job.cancelled() {
-            bail!("Annullato.");
+            bail!(crate::tr!("Cancelled."));
         }
         if !status.success() {
-            bail!("ffmpeg ha restituito un errore:\n{}", tail(&err, 12));
+            bail!(
+                "{}\n{}",
+                crate::tr!("ffmpeg reported an error:"),
+                tail(&err, 12)
+            );
         }
         job.progress(base + span);
         Ok(())
@@ -246,7 +251,11 @@ impl Ff {
         args.extend([s("-f"), s("image2pipe"), s("-c:v"), s("png"), s("-")]);
         let (ok, out, err) = self.exec(&args)?;
         if !ok || out.is_empty() {
-            bail!("Estrazione fotogramma fallita: {}", tail(&err, 4));
+            bail!(
+                "{}: {}",
+                crate::tr!("Frame extraction failed"),
+                tail(&err, 4)
+            );
         }
         Ok(image::load_from_memory(&out)?.to_rgba8())
     }
@@ -286,7 +295,7 @@ impl Ff {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| anyhow!("Impossibile avviare ffmpeg: {e}"))
+            .map_err(|e| anyhow!("{}: {e}", crate::tr!("Cannot start ffmpeg")))
     }
 
     /// Avvia ffmpeg che legge fotogrammi grezzi da stdin.
@@ -304,7 +313,7 @@ impl Ff {
             }
         }
         c.spawn()
-            .map_err(|e| anyhow!("Impossibile avviare ffmpeg: {e}"))
+            .map_err(|e| anyhow!("{}: {e}", crate::tr!("Cannot start ffmpeg")))
     }
 }
 

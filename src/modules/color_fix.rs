@@ -1,4 +1,5 @@
-//! Diagnosi e correzione dei colori: unisce analisi_colore_video.py e fix_colori_video.py.
+//! Colour check & fix: tells whether the colour data (U/V planes) is sane or lost,
+//! and tries the usual fixes for pink/green videos.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -9,6 +10,7 @@ use rayon::prelude::*;
 use crate::core::ffmpeg::{Ff, MediaInfo, VIDEO_EXTS, p, s};
 use crate::core::job::Job;
 use crate::theme;
+use crate::tr;
 use crate::widgets::{self, FileList};
 
 use super::{Category, Env, Tool};
@@ -19,14 +21,14 @@ const SHIFT: &str = "lutyuv=u='mod(val+128,256)':v='mod(val+128,256)'";
 const INV: &str = "lutyuv=u='255-val':v='255-val'";
 
 const CANDIDATES: [(&str, &[&str]); 8] = [
-    ("originale", &[]),
-    ("scambio U/V", &[SWAP]),
+    ("original", &[]),
+    ("swap U/V", &[SWAP]),
     ("chroma shift 128", &[SHIFT]),
-    ("chroma invertito", &[INV]),
-    ("scambio + shift", &[SWAP, SHIFT]),
-    ("scambio + invertito", &[SWAP, INV]),
-    ("shift + invertito", &[SHIFT, INV]),
-    ("bianco e nero", &["format=gray"]),
+    ("inverted chroma", &[INV]),
+    ("swap + shift", &[SWAP, SHIFT]),
+    ("swap + inverted", &[SWAP, INV]),
+    ("shift + inverted", &[SHIFT, INV]),
+    ("black and white", &["format=gray"]),
 ];
 
 fn chain(i: usize) -> String {
@@ -48,12 +50,30 @@ struct Row {
     mv: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Verdict {
+    Gray,
+    Lost,
+    Sign,
+    Ok,
+    Unreadable,
+}
+
+fn verdict_color(v: Verdict) -> egui::Color32 {
+    match v {
+        Verdict::Gray => theme::subtext(),
+        Verdict::Lost | Verdict::Unreadable => theme::error(),
+        Verdict::Sign => theme::warning(),
+        Verdict::Ok => theme::success(),
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Report {
     name: String,
     info: MediaInfo,
     rows: Vec<Row>,
-    verdict: (egui::Color32, String),
+    verdict: (Verdict, String),
 }
 
 fn stats(a: &[f32]) -> (f64, f64) {
@@ -164,35 +184,57 @@ fn analyze(ff: &Ff, path: &Path) -> Result<Report> {
             info,
             rows,
             verdict: (
-                theme::ERROR,
-                "Impossibile leggere fotogrammi da questo file.".into(),
+                Verdict::Unreadable,
+                tr!("Cannot read frames from this file.").into(),
             ),
         });
     }
     let cuv = median(rows.iter().map(|r| r.cuv).collect());
     let su = median(rows.iter().map(|r| r.su).collect());
     let sv = median(rows.iter().map(|r| r.sv).collect());
-    let verdict = if cuv.is_nan() || (su < 3.0 && sv < 3.0) {
-        (theme::SUBTEXT, "Il video è praticamente senza colore (U e V quasi costanti): è in bianco e nero. Per dargli colore usa «Colorizza».".to_string())
+    let (kind, text) = if cuv.is_nan() || (su < 3.0 && sv < 3.0) {
+        (
+            Verdict::Gray,
+            tr!(
+                "The video has practically no colour (U and V almost constant): it is black and white. To add colour use “Colorize”."
+            ),
+        )
     } else if cuv >= 0.9 {
-        (theme::ERROR, "SOSPETTO FORTE: i due canali di colore sono quasi identici tra loro. In un video normale non succede: i dati di colore scritti nel file sono duplicati o errati, quindi i colori originali sono con ogni probabilità PERSI e non recuperabili.".to_string())
+        (
+            Verdict::Lost,
+            tr!(
+                "STRONG SUSPICION: the two colour channels are almost identical. This never happens in a normal video: the colour data written in the file is duplicated or wrong, so the original colours are most likely LOST and cannot be recovered."
+            ),
+        )
     } else if cuv <= -0.9 {
-        (theme::WARNING, "I due canali di colore sono uno l'opposto dell'altro: strano, ma potrebbe essere un errore di segno. Prova le correzioni qui sotto.".to_string())
+        (
+            Verdict::Sign,
+            tr!(
+                "The two colour channels are the opposite of each other: odd, but it may be a sign error. Try the fixes below."
+            ),
+        )
     } else {
-        (theme::SUCCESS, "I canali di colore sono indipendenti, come in un video normale. Se i colori appaiono sbagliati è probabilmente correggibile: prova le correzioni qui sotto.".to_string())
+        (
+            Verdict::Ok,
+            tr!(
+                "The colour channels are independent, as in a normal video. If the colours look wrong they can probably be fixed: try the fixes below."
+            ),
+        )
     };
-    let verdict = (
-        verdict.0,
-        format!(
-            "Mediana: corr U-V = {cuv:.2}, deviazione U = {su:.1}, V = {sv:.1}.\n{}",
-            verdict.1
-        ),
+    let text = format!(
+        "{}\n{text}",
+        tr!(
+            "Median: U-V correlation = {c}, U deviation = {u}, V = {v}.",
+            c = format!("{cuv:.2}"),
+            u = format!("{su:.1}"),
+            v = format!("{sv:.1}")
+        )
     );
     Ok(Report {
         name,
         info,
         rows,
-        verdict,
+        verdict: (kind, text),
     })
 }
 
@@ -212,7 +254,7 @@ pub struct ColorFix {
 impl ColorFix {
     pub fn new(ctx: &egui::Context) -> Self {
         ColorFix {
-            list: FileList::new(VIDEO_EXTS, "video"),
+            list: FileList::new(VIDEO_EXTS, "Videos"),
             reports: Default::default(),
             analysis: Job::new(ctx),
             previews: Default::default(),
@@ -226,12 +268,25 @@ impl ColorFix {
     }
 }
 
+fn candidate_name(i: usize) -> &'static str {
+    match i {
+        0 => tr!("original"),
+        1 => tr!("swap U/V"),
+        2 => tr!("chroma shift 128"),
+        3 => tr!("inverted chroma"),
+        4 => tr!("swap + shift"),
+        5 => tr!("swap + inverted"),
+        6 => tr!("shift + inverted"),
+        _ => tr!("black and white"),
+    }
+}
+
 impl Tool for ColorFix {
     fn id(&self) -> &'static str {
         "color_fix"
     }
     fn name(&self) -> &'static str {
-        "Diagnosi e fix colori"
+        tr!("Colour check & fix")
     }
     fn icon(&self) -> &'static str {
         "🎨"
@@ -240,7 +295,9 @@ impl Tool for ColorFix {
         Category::Video
     }
     fn description(&self) -> &'static str {
-        "Controlla se i dati di colore (canali U/V) sono sani o persi, e prova le correzioni tipiche per video rosa/verdi (scambio, shift, inversione) applicando quella giusta."
+        tr!(
+            "Checks whether the colour data (U/V channels) is healthy or lost, and tries the usual fixes for pink/green videos (swap, shift, inversion), then applies the right one."
+        )
     }
     fn busy(&self) -> bool {
         self.job.is_running()
@@ -251,25 +308,37 @@ impl Tool for ColorFix {
 
     fn ui(&mut self, ui: &mut egui::Ui, env: &Env) {
         let ff = env.deps.ff();
-        self.list.toolbar(ui, !self.analysis.is_running());
-        let sel_changed = self.list.list(ui, 110.0, |_, _, _| {});
-        if sel_changed {
-            self.chosen = None;
-            self.previews.lock().unwrap().clear();
-            self.tex.clear();
-        }
-        theme::hint(
-            ui,
-            "Suggerimento: aggiungi anche un video registrato bene con lo stesso dispositivo, per confronto.",
-        );
-
-        theme::section(ui, "1. Analisi dei canali colore");
-        ui.horizontal(|ui| {
+        theme::group(ui, tr!("Videos"), |ui| {
+            self.list.toolbar(ui, !self.analysis.is_running());
+            let changed = self
+                .list
+                .list(ui, widgets::list_height(ui, 0.16, 110.0), |_, _, _| {});
+            if changed {
+                self.chosen = None;
+                self.previews.lock().unwrap().clear();
+                self.tex.clear();
+                self.tex_for = usize::MAX;
+            }
+            theme::hint(
+                ui,
+                tr!("Tip: also add a video recorded correctly with the same device, to compare."),
+            );
+        });
+        ui.add_space(8.0);
+        theme::group(ui, tr!("1. Analyse the colour channels"), |ui| {
+            let reason = if ff.is_none() {
+                tr!("ffmpeg is missing")
+            } else if self.list.files.is_empty() {
+                tr!("Add at least one video")
+            } else {
+                ""
+            };
             if ui
                 .add_enabled(
-                    ff.is_some() && !self.list.files.is_empty() && !self.analysis.is_running(),
-                    egui::Button::new("🔬 Analizza tutti i file"),
+                    reason.is_empty() && !self.analysis.is_running(),
+                    egui::Button::new(format!("🔬 {}", tr!("Analyse all files"))),
                 )
+                .on_disabled_hover_text(reason)
                 .clicked()
             {
                 let (ff, files, out) = (
@@ -278,203 +347,259 @@ impl Tool for ColorFix {
                     self.reports.clone(),
                 );
                 out.lock().unwrap().clear();
-                self.analysis.start("Analisi colori…", move |job| {
+                self.analysis.start(tr!("Analysing colours…"), move |job| {
                     for (i, f) in files.iter().enumerate() {
                         job.check()?;
-                        job.status(format!("Analisi {}/{}", i + 1, files.len()));
+                        job.status(tr!("Analysis {i}/{n}", i = i + 1, n = files.len()));
                         match analyze(&ff, f) {
                             Ok(r) => out.lock().unwrap().push(r),
                             Err(e) => job.log(format!("{}: {e:#}", f.display())),
                         }
                         job.progress((i + 1) as f32 / files.len() as f32);
                     }
-                    Ok("Analisi completata.".into())
+                    Ok(tr!("Analysis completed.").into())
                 });
             }
-        });
-        self.analysis.ui(ui);
-        for r in self.reports.lock().unwrap().iter() {
-            theme::card(ui, |ui| {
-                ui.label(egui::RichText::new(&r.name).strong());
-                theme::hint(
-                    ui,
-                    &format!(
-                        "{}x{}  {}  pix_fmt={}  {}",
-                        r.info.width,
-                        r.info.height,
-                        r.info.video_codec,
-                        r.info.pix_fmt,
-                        r.info.color_info
-                    ),
-                );
-                egui::Grid::new(("cf", &r.name))
-                    .striped(true)
-                    .spacing([18.0, 2.0])
-                    .show(ui, |ui| {
-                        for h in [
-                            "tempo", "corr U-V", "corr Y-U", "corr Y-V", "dev. U", "dev. V",
-                            "media U", "media V",
-                        ] {
-                            ui.label(egui::RichText::new(h).color(theme::SUBTEXT));
-                        }
-                        ui.end_row();
-                        for row in &r.rows {
-                            ui.monospace(format!("{:.0}s", row.t));
-                            for v in [row.cuv, row.cyu, row.cyv] {
-                                ui.monospace(if v.is_nan() {
-                                    "—".to_string()
-                                } else {
-                                    format!("{v:.2}")
-                                });
+            self.analysis.ui(ui);
+            for r in self.reports.lock().unwrap().iter() {
+                ui.add_space(6.0);
+                theme::card(ui, |ui| {
+                    ui.label(egui::RichText::new(&r.name).strong());
+                    theme::hint(
+                        ui,
+                        &format!(
+                            "{}x{}  {}  pix_fmt={}  {}",
+                            r.info.width,
+                            r.info.height,
+                            r.info.video_codec,
+                            r.info.pix_fmt,
+                            r.info.color_info
+                        ),
+                    );
+                    egui::Grid::new(("cf", &r.name))
+                        .striped(true)
+                        .spacing([22.0, 4.0])
+                        .show(ui, |ui| {
+                            for h in [
+                                tr!("time"),
+                                tr!("U-V corr."),
+                                tr!("Y-U corr."),
+                                tr!("Y-V corr."),
+                                tr!("U dev."),
+                                tr!("V dev."),
+                                tr!("U mean"),
+                                tr!("V mean"),
+                            ] {
+                                ui.label(egui::RichText::new(h).color(theme::subtext()));
                             }
-                            ui.monospace(format!("{:.1}", row.su));
-                            ui.monospace(format!("{:.1}", row.sv));
-                            ui.monospace(format!("{:.0}", row.mu));
-                            ui.monospace(format!("{:.0}", row.mv));
                             ui.end_row();
-                        }
-                    });
-                ui.colored_label(r.verdict.0, &r.verdict.1);
-            });
-        }
-
-        theme::section(ui, "2. Prova le correzioni sul file selezionato");
-        let cur = self.list.current().cloned();
-        ui.horizontal(|ui| {
-            ui.label("Secondo dell'anteprima:");
-            ui.add(
-                egui::DragValue::new(&mut self.pv_time)
-                    .range(0.0..=36000.0)
-                    .speed(0.5)
-                    .suffix(" s"),
-            );
-            if ui
-                .add_enabled(
-                    ff.is_some() && cur.is_some() && !self.pv_job.is_running(),
-                    egui::Button::new("🖼 Genera anteprime"),
-                )
-                .clicked()
-            {
-                let (ff, f, t, out) = (
-                    ff.clone().unwrap(),
-                    cur.clone().unwrap(),
-                    self.pv_time,
-                    self.previews.clone(),
-                );
-                self.chosen = None;
-                self.tex_for = usize::MAX;
-                self.pv_job.start("Creo le anteprime…", move |job| {
-                    let imgs: Vec<Option<image::RgbaImage>> = (0..CANDIDATES.len())
-                        .into_par_iter()
-                        .map(|i| {
-                            let vf = format!("{},scale=360:-2", chain(i));
-                            for sec in [t, 0.0] {
-                                if let Ok(im) =
-                                    ff.grab_rgba(&[s("-ss"), format!("{sec}"), s("-i"), p(&f)], &vf)
-                                {
-                                    return Some(im);
+                            for row in &r.rows {
+                                ui.monospace(format!("{:.0}s", row.t));
+                                for v in [row.cuv, row.cyu, row.cyv] {
+                                    ui.monospace(if v.is_nan() {
+                                        "—".to_string()
+                                    } else {
+                                        format!("{v:.2}")
+                                    });
                                 }
+                                ui.monospace(format!("{:.1}", row.su));
+                                ui.monospace(format!("{:.1}", row.sv));
+                                ui.monospace(format!("{:.0}", row.mu));
+                                ui.monospace(format!("{:.0}", row.mv));
+                                ui.end_row();
                             }
-                            None
-                        })
-                        .collect();
-                    job.check()?;
-                    *out.lock().unwrap() = imgs;
-                    Ok("Clicca sull'immagine con i colori giusti.".into())
+                        });
+                    theme::notice(ui, verdict_color(r.verdict.0), &r.verdict.1);
                 });
             }
         });
-        self.pv_job.ui(ui);
-        {
-            let pv = self.previews.lock().unwrap();
-            if !pv.is_empty() && self.tex_for != pv.len() {
-                self.tex = pv
-                    .iter()
-                    .enumerate()
-                    .map(|(i, im)| {
-                        im.as_ref()
-                            .map(|im| widgets::texture(env.ctx, &format!("cf{i}"), im))
-                    })
-                    .collect();
-                self.tex_for = pv.len();
-            }
-        }
-        if !self.tex.is_empty() {
-            let w = (ui.available_width() - 40.0) / 4.0;
-            egui::Grid::new("cf_pv").spacing([8.0, 8.0]).show(ui, |ui| {
-                for i in 0..self.tex.len() {
-                    ui.vertical(|ui| {
-                        let sel = self.chosen == Some(i);
-                        let title = format!("[{i}] {}", CANDIDATES[i].0);
-                        ui.label(
-                            egui::RichText::new(title)
-                                .color(if sel { theme::ACCENT2 } else { theme::TEXT })
-                                .strong(),
-                        );
-                        let r = match &self.tex[i] {
-                            Some(t) => widgets::show_texture(ui, t, w),
-                            None => ui.label("non disponibile"),
-                        };
-                        if sel {
-                            ui.painter().rect_stroke(
-                                r.rect.expand(2.0),
-                                4.0,
-                                egui::Stroke::new(3.0, theme::ACCENT2),
-                                egui::StrokeKind::Outside,
-                            );
-                        }
-                        if r.clicked() {
-                            self.chosen = Some(i);
-                        }
+        ui.add_space(8.0);
+        let cur = self.list.current().cloned();
+        theme::group(ui, tr!("2. Try the fixes on the selected video"), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(tr!("Preview at second"));
+                ui.add(
+                    egui::DragValue::new(&mut self.pv_time)
+                        .range(0.0..=36000.0)
+                        .speed(0.5)
+                        .suffix(" s"),
+                );
+                let reason = if ff.is_none() {
+                    tr!("ffmpeg is missing")
+                } else if cur.is_none() {
+                    tr!("Add at least one video")
+                } else {
+                    ""
+                };
+                if ui
+                    .add_enabled(
+                        reason.is_empty() && !self.pv_job.is_running(),
+                        egui::Button::new(format!("🖼 {}", tr!("Make previews"))),
+                    )
+                    .on_disabled_hover_text(reason)
+                    .clicked()
+                {
+                    let (ff, f, t, out) = (
+                        ff.clone().unwrap(),
+                        cur.clone().unwrap(),
+                        self.pv_time,
+                        self.previews.clone(),
+                    );
+                    self.chosen = None;
+                    self.tex_for = usize::MAX;
+                    self.pv_job.start(tr!("Making previews…"), move |job| {
+                        let imgs: Vec<Option<image::RgbaImage>> = (0..CANDIDATES.len())
+                            .into_par_iter()
+                            .map(|i| {
+                                let vf = format!("{},scale=480:-2", chain(i));
+                                for sec in [t, 0.0] {
+                                    if let Ok(im) = ff.grab_rgba(
+                                        &[s("-ss"), format!("{sec}"), s("-i"), p(&f)],
+                                        &vf,
+                                    ) {
+                                        return Some(im);
+                                    }
+                                }
+                                None
+                            })
+                            .collect();
+                        job.check()?;
+                        *out.lock().unwrap() = imgs;
+                        Ok(tr!("Click the image with the right colours.").into())
                     });
-                    if i % 4 == 3 {
-                        ui.end_row();
-                    }
                 }
             });
-            theme::hint(
-                ui,
-                "Se la [0] originale è già corretta il file è a posto: il problema è il lettore (es. VLC con decodifica hardware).",
-            );
-        }
+            self.pv_job.ui(ui);
+            {
+                let pv = self.previews.lock().unwrap();
+                if !pv.is_empty() && self.tex_for != pv.len() {
+                    self.tex = pv
+                        .iter()
+                        .enumerate()
+                        .map(|(i, im)| {
+                            im.as_ref()
+                                .map(|im| widgets::texture(env.ctx, &format!("cf{i}"), im))
+                        })
+                        .collect();
+                    self.tex_for = pv.len();
+                }
+            }
+            if !self.tex.is_empty() {
+                let cols = if ui.available_width() > 1300.0 { 4 } else { 2 };
+                let w = (ui.available_width() - 16.0 * cols as f32) / cols as f32;
+                egui::Grid::new("cf_pv")
+                    .spacing([12.0, 12.0])
+                    .show(ui, |ui| {
+                        for i in 0..self.tex.len() {
+                            ui.vertical(|ui| {
+                                let sel = self.chosen == Some(i);
+                                let title = format!("[{i}] {}", candidate_name(i));
+                                ui.label(
+                                    egui::RichText::new(title)
+                                        .color(if sel {
+                                            theme::accent_text()
+                                        } else {
+                                            theme::text()
+                                        })
+                                        .strong(),
+                                );
+                                let r = match &self.tex[i] {
+                                    Some(t) => widgets::show_texture(ui, t, w),
+                                    None => ui.label(tr!("not available")),
+                                };
+                                let r = r.on_hover_text(tr!("Choose this fix"));
+                                if sel {
+                                    ui.painter().rect_stroke(
+                                        r.rect.expand(3.0),
+                                        4.0,
+                                        egui::Stroke::new(4.0, theme::accent()),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                } else if r.hovered() {
+                                    ui.painter().rect_stroke(
+                                        r.rect.expand(2.0),
+                                        4.0,
+                                        egui::Stroke::new(2.0, theme::border()),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                }
+                                if r.clicked() {
+                                    self.chosen = Some(i);
+                                }
+                            });
+                            if i % cols == cols - 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                theme::hint(
+                    ui,
+                    tr!(
+                        "If [0] original already looks right, the file is fine: the problem is the player (e.g. VLC with hardware decoding)."
+                    ),
+                );
+            }
+        });
+    }
 
-        ui.add_space(8.0);
-        let can = ff.is_some() && cur.is_some() && self.chosen.is_some() && !self.job.is_running();
-        if theme::primary(ui, "✔  Applica a tutto il video", can) {
-            let (ff, f, n) = (ff.unwrap(), cur.unwrap(), self.chosen.unwrap());
-            self.job.start("Correzione colori…", move |job| {
-                let info = ff.probe(&f)?;
-                let out = crate::core::ffmpeg::sibling(&f, "_corretto", "mp4", None);
-                let a = vec![
-                    s("-i"),
-                    p(&f),
-                    s("-map"),
-                    s("0:v:0"),
-                    s("-map"),
-                    s("0:a?"),
-                    s("-vf"),
-                    chain(n),
-                    s("-c:v"),
-                    s("libx264"),
-                    s("-crf"),
-                    s("18"),
-                    s("-preset"),
-                    s("medium"),
-                    s("-pix_fmt"),
-                    s("yuv420p"),
-                    s("-c:a"),
-                    s("aac"),
-                    s("-b:a"),
-                    s("192k"),
-                    s("-movflags"),
-                    s("+faststart"),
-                    p(&out),
-                ];
-                ff.run(&a, job, info.duration, 0.0, 1.0)?;
-                job.add_output(out.clone());
-                Ok(format!("Fatto: {}", out.display()))
+    fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
+        let cur = self.list.current().cloned();
+        ui.horizontal(|ui| {
+            if let Some(c) = self.chosen {
+                ui.label(tr!("Chosen fix: [{i}] {n}", i = c, n = candidate_name(c)));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reason = if env.deps.ff().is_none() {
+                    tr!("ffmpeg is missing")
+                } else if cur.is_none() {
+                    tr!("Add at least one video")
+                } else if self.chosen.is_none() {
+                    tr!("Make the previews and click the right one first")
+                } else {
+                    ""
+                };
+                if theme::primary(
+                    ui,
+                    &format!("✔  {}", tr!("Apply to the whole video")),
+                    reason.is_empty() && !self.job.is_running(),
+                    reason,
+                ) {
+                    let (ff, f, n) = (env.deps.ff().unwrap(), cur.unwrap(), self.chosen.unwrap());
+                    self.job.start(tr!("Fixing colours…"), move |job| {
+                        let info = ff.probe(&f)?;
+                        let out = crate::core::ffmpeg::sibling(&f, "_fixed", "mp4", None);
+                        let a = vec![
+                            s("-i"),
+                            p(&f),
+                            s("-map"),
+                            s("0:v:0"),
+                            s("-map"),
+                            s("0:a?"),
+                            s("-vf"),
+                            chain(n),
+                            s("-c:v"),
+                            s("libx264"),
+                            s("-crf"),
+                            s("18"),
+                            s("-preset"),
+                            s("medium"),
+                            s("-pix_fmt"),
+                            s("yuv420p"),
+                            s("-c:a"),
+                            s("aac"),
+                            s("-b:a"),
+                            s("192k"),
+                            s("-movflags"),
+                            s("+faststart"),
+                            p(&out),
+                        ];
+                        ff.run(&a, job, info.duration, 0.0, 1.0)?;
+                        job.add_output(out.clone());
+                        Ok(tr!("Done: {f}", f = out.display()))
+                    });
+                }
             });
-        }
+        });
         self.job.ui(ui);
     }
 }
@@ -504,7 +629,7 @@ mod tests {
         println!("{}", r.verdict.1);
         assert_eq!(r.rows.len(), 7);
         let r = analyze(&ff, &d.join("bw_dark.mp4")).unwrap();
-        assert!(r.verdict.1.contains("bianco e nero"), "{}", r.verdict.1);
+        assert_eq!(r.verdict.0, Verdict::Gray, "{}", r.verdict.1);
         for i in 0..CANDIDATES.len() {
             ff.grab_rgba(
                 &[s("-ss"), s("1"), s("-i"), p(&d.join("clip.mp4"))],

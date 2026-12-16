@@ -14,7 +14,7 @@ fn main() {
         "FileDescription",
         "Media Toolbox - strumenti video, audio e file",
     );
-    res.set("LegalCopyright", "Roberto Gennari");
+    res.set("LegalCopyright", "zafirho");
     if let Err(e) = res.compile() {
         // Non blocchiamo la compilazione per l'icona: l'exe funziona lo stesso.
         println!("cargo:warning=Risorse Windows non incorporate: {e}");

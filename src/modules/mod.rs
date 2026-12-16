@@ -1,6 +1,6 @@
-//! Registro dei moduli. Per aggiungerne uno nuovo:
-//!  1. crea `src/modules/mio_modulo.rs` con una struct che implementa `Tool`;
-//!  2. aggiungi `pub mod mio_modulo;` qui sotto e un'istanza in `all()`.
+//! Module registry. To add a module:
+//!  1. create `src/modules/my_module.rs` with a struct implementing `Tool`;
+//!  2. add `pub mod my_module;` below and an instance in `all()`.
 
 use std::path::PathBuf;
 
@@ -28,9 +28,9 @@ pub enum Category {
 impl Category {
     pub fn label(self) -> &'static str {
         match self {
-            Category::Video => "VIDEO",
-            Category::Audio => "AUDIO",
-            Category::File => "FILE E WEB",
+            Category::Video => crate::tr!("VIDEO"),
+            Category::Audio => crate::tr!("AUDIO"),
+            Category::File => crate::tr!("FILES & WEB"),
         }
     }
 }
@@ -57,7 +57,10 @@ pub trait Tool {
     fn needs(&self) -> &'static [Need] {
         &[Need::Ffmpeg]
     }
+    /// Module body (scrollable).
     fn ui(&mut self, ui: &mut egui::Ui, env: &Env);
+    /// Fixed bar at the bottom: main buttons, progress and result. Always visible.
+    fn footer(&mut self, _ui: &mut egui::Ui, _env: &Env) {}
     /// File trascinati sulla finestra mentre il modulo e' aperto.
     fn on_drop(&mut self, _paths: Vec<PathBuf>) {}
     fn busy(&self) -> bool {

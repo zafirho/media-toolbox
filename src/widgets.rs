@@ -1,9 +1,10 @@
-//! Componenti riusabili: lista file, selettori di percorso, anteprime.
+//! Reusable components: file list, path pickers, previews, responsive layout.
 
 use std::path::{Path, PathBuf};
 
 use crate::core::ffmpeg::has_ext;
 use crate::theme;
+use crate::tr;
 
 fn last_dir() -> &'static std::sync::Mutex<Option<PathBuf>> {
     static D: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> = std::sync::OnceLock::new();
@@ -33,7 +34,7 @@ pub fn pick_files(title: &str, filter_name: &str, exts: &[&str]) -> Vec<PathBuf>
         d = d.add_filter(filter_name, exts);
     }
     let v = d
-        .add_filter("Tutti i file", &["*"])
+        .add_filter(tr!("All files"), &["*"])
         .pick_files()
         .unwrap_or_default();
     if let Some(p) = v.first() {
@@ -47,7 +48,7 @@ pub fn pick_file(title: &str, filter_name: &str, exts: &[&str]) -> Option<PathBu
     if !exts.is_empty() {
         d = d.add_filter(filter_name, exts);
     }
-    let p = d.add_filter("Tutti i file", &["*"]).pick_file();
+    let p = d.add_filter(tr!("All files"), &["*"]).pick_file();
     if let Some(p) = &p {
         remember(p);
     }
@@ -78,34 +79,39 @@ pub fn save_file(
     p
 }
 
-/// Riga "etichetta  [percorso]  [Scegli…]" per una cartella.
+fn path_label(ui: &mut egui::Ui, value: &Option<PathBuf>, placeholder: &str) {
+    let text = value
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| placeholder.to_string());
+    let col = if value.is_some() {
+        theme::text()
+    } else {
+        theme::subtext()
+    };
+    let r = ui.add(egui::Label::new(egui::RichText::new(text).color(col)).truncate());
+    if let Some(p) = value {
+        r.on_hover_text(p.display().to_string());
+    }
+}
+
+/// "label  [path]  [Browse…]" for a folder.
 pub fn folder_row(ui: &mut egui::Ui, label: &str, value: &mut Option<PathBuf>, placeholder: &str) {
     ui.horizontal(|ui| {
         ui.label(label);
-        let text = value
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| placeholder.to_string());
-        ui.add(
-            egui::Label::new(egui::RichText::new(text).color(if value.is_some() {
-                theme::TEXT
-            } else {
-                theme::SUBTEXT
-            }))
-            .truncate(),
-        );
-        if ui.button("Scegli…").clicked() {
+        if ui.button(tr!("Browse…")).clicked() {
             if let Some(p) = pick_folder(label) {
                 *value = Some(p);
             }
         }
-        if value.is_some() && ui.small_button("✕").on_hover_text("Ripristina").clicked() {
+        if value.is_some() && ui.button("✕").on_hover_text(tr!("Reset")).clicked() {
             *value = None;
         }
+        path_label(ui, value, placeholder);
     });
 }
 
-/// Riga per un singolo file.
+/// Row for a single file. Returns true if it changed.
 pub fn file_row(
     ui: &mut egui::Ui,
     label: &str,
@@ -116,33 +122,46 @@ pub fn file_row(
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(label);
-        let text = value
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "nessun file".into());
-        ui.add(
-            egui::Label::new(egui::RichText::new(text).color(if value.is_some() {
-                theme::TEXT
-            } else {
-                theme::SUBTEXT
-            }))
-            .truncate(),
-        );
-        if ui.button("Scegli…").clicked() {
+        if ui.button(tr!("Browse…")).clicked() {
             if let Some(p) = pick_file(label, filter, exts) {
                 *value = Some(p);
                 changed = true;
             }
         }
-        if value.is_some() && ui.small_button("✕").clicked() {
+        if value.is_some() && ui.button("✕").on_hover_text(tr!("Remove")).clicked() {
             *value = None;
             changed = true;
         }
+        path_label(ui, value, tr!("no file"));
     });
     changed
 }
 
-/// Lista di file con selezione, aggiunta da finestra, cartella o trascinamento.
+/// Height for lists: grows with the window.
+pub fn list_height(ui: &egui::Ui, frac: f32, min: f32) -> f32 {
+    (ui.ctx().content_rect().height() * frac).max(min)
+}
+
+/// Two columns when the window is wide enough, otherwise one below the other.
+pub fn two_columns(
+    ui: &mut egui::Ui,
+    left: impl FnOnce(&mut egui::Ui),
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    if ui.available_width() >= 860.0 {
+        ui.columns(2, |c| {
+            let (a, b) = c.split_at_mut(1);
+            a[0].vertical(|ui| left(ui));
+            b[0].vertical(|ui| right(ui));
+        });
+    } else {
+        left(ui);
+        ui.add_space(8.0);
+        right(ui);
+    }
+}
+
+/// File list with selection, add by dialog, folder or drag & drop.
 pub struct FileList {
     pub files: Vec<PathBuf>,
     pub selected: Option<usize>,
@@ -151,6 +170,7 @@ pub struct FileList {
 }
 
 impl FileList {
+    /// `kind` is an English plural noun translated with tr!, e.g. "videos".
     pub fn new(exts: &'static [&'static str], kind: &'static str) -> Self {
         FileList {
             files: Vec::new(),
@@ -182,28 +202,34 @@ impl FileList {
             .or(self.files.first())
     }
 
-    /// Barra con Aggiungi / Cartella / Rimuovi / Svuota. Restituisce true se la lista cambia.
+    /// Add / Folder / Remove / Clear bar. Returns true if the list changed.
     pub fn toolbar(&mut self, ui: &mut egui::Ui, enabled: bool) -> bool {
         let before = self.files.len();
         let mut changed = false;
         ui.add_enabled_ui(enabled, |ui| {
-            ui.horizontal(|ui| {
-                if theme::accent_button(ui, &format!("＋ Aggiungi {}", self.kind)).clicked() {
-                    let v = pick_files("Scegli i file", self.kind, self.exts);
+            ui.horizontal_wrapped(|ui| {
+                if theme::accent_button(ui, &format!("＋ {}", tr!("Add files…"))).clicked() {
+                    let v = pick_files(tr!("Choose files"), crate::i18n::t(self.kind), self.exts);
                     self.add(v);
                 }
                 if ui
-                    .button("📁 Cartella…")
-                    .on_hover_text("Aggiunge tutti i file compatibili della cartella")
+                    .button(format!("📁 {}", tr!("Add folder…")))
+                    .on_hover_text(tr!(
+                        "Adds all compatible files in the folder. Hold Shift to include subfolders."
+                    ))
                     .clicked()
                 {
-                    if let Some(d) = pick_folder("Scegli la cartella") {
+                    if let Some(d) = pick_folder(tr!("Choose folder")) {
                         let rec = ui.input(|i| i.modifiers.shift);
                         self.add(scan_dir(&d, self.exts, rec));
                     }
                 }
                 if ui
-                    .add_enabled(self.selected.is_some(), egui::Button::new("✕ Rimuovi"))
+                    .add_enabled(
+                        self.selected.is_some(),
+                        egui::Button::new(format!("✕ {}", tr!("Remove"))),
+                    )
+                    .on_disabled_hover_text(tr!("Select a file first"))
                     .clicked()
                 {
                     if let Some(i) = self.selected {
@@ -218,21 +244,20 @@ impl FileList {
                         changed = true;
                     }
                 }
-                if ui.button("Svuota").clicked() {
+                if ui
+                    .add_enabled(!self.files.is_empty(), egui::Button::new(tr!("Clear")))
+                    .clicked()
+                {
                     self.files.clear();
                     self.selected = None;
                     changed = true;
                 }
-                theme::hint(
-                    ui,
-                    &format!("{} file · puoi anche trascinarli qui", self.files.len()),
-                );
             });
         });
         changed || before != self.files.len()
     }
 
-    /// Lista con colonna extra opzionale. Restituisce true se cambia la selezione.
+    /// List with an optional extra column. Returns true if the selection changed.
     pub fn list(
         &mut self,
         ui: &mut egui::Ui,
@@ -240,24 +265,25 @@ impl FileList {
         mut extra: impl FnMut(&mut egui::Ui, usize, &Path),
     ) -> bool {
         let mut changed = false;
+        let p = theme::pal();
         egui::Frame::new()
-            .fill(theme::BG)
+            .fill(p.bg)
+            .stroke(egui::Stroke::new(1.0, p.border))
             .corner_radius(6)
             .inner_margin(6)
             .show(ui, |ui| {
                 ui.set_min_height(height);
+                ui.set_width(ui.available_width());
                 if self.files.is_empty() {
                     empty_hint(
                         ui,
                         height,
-                        &format!(
-                            "Nessun file. Aggiungi {} o trascinali sulla finestra.",
-                            self.kind
-                        ),
+                        &tr!("No files yet. Click “Add files…” or drag them onto the window."),
                     );
                     return;
                 }
                 egui::ScrollArea::vertical()
+                    .id_salt(("fl", self.kind))
                     .max_height(height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
@@ -269,16 +295,19 @@ impl FileList {
                                     .map(|n| n.to_string_lossy().into_owned())
                                     .unwrap_or_default();
                                 let sel = self.selected == Some(i);
-                                let w = ui.available_width().clamp(120.0, 420.0);
+                                let w = (ui.available_width() * 0.55).clamp(160.0, 520.0);
+                                let txt = egui::RichText::new(format!("{:>2}  {name}", i + 1));
+                                let txt = if sel {
+                                    txt.color(egui::Color32::WHITE)
+                                } else {
+                                    txt
+                                };
                                 let r = ui
                                     .add(
-                                        egui::Button::selectable(
-                                            sel,
-                                            format!("{:>2}  {name}", i + 1),
-                                        )
-                                        .truncate()
-                                        .right_text("")
-                                        .min_size(egui::vec2(w, 20.0)),
+                                        egui::Button::selectable(sel, txt)
+                                            .truncate()
+                                            .right_text("")
+                                            .min_size(egui::vec2(w, 28.0)),
                                     )
                                     .on_hover_text(path.display().to_string());
                                 if r.clicked() && !sel {
@@ -312,7 +341,6 @@ pub fn scan_dir(dir: &Path, exts: &[&str], recursive: bool) -> Vec<PathBuf> {
     out
 }
 
-/// Converte un'immagine RGBA in texture egui.
 pub fn texture(ctx: &egui::Context, name: &str, img: &image::RgbaImage) -> egui::TextureHandle {
     let ci = egui::ColorImage::from_rgba_unmultiplied(
         [img.width() as usize, img.height() as usize],
@@ -321,17 +349,26 @@ pub fn texture(ctx: &egui::Context, name: &str, img: &image::RgbaImage) -> egui:
     ctx.load_texture(name, ci, egui::TextureOptions::LINEAR)
 }
 
-/// Mostra una texture adattandola alla larghezza indicata.
-pub fn show_texture(ui: &mut egui::Ui, tex: &egui::TextureHandle, max_w: f32) -> egui::Response {
+/// Shows a texture scaled to fit `max_w` x `max_h`.
+pub fn show_texture_fit(
+    ui: &mut egui::Ui,
+    tex: &egui::TextureHandle,
+    max_w: f32,
+    max_h: f32,
+) -> egui::Response {
     let s = tex.resolution_vec2();
-    let scale = (max_w / s.x).min(1.0);
+    let scale = (max_w / s.x).min(max_h / s.y);
     ui.add(egui::Image::new((tex.id(), s * scale)).sense(egui::Sense::click()))
 }
 
-/// Messaggio centrato in un riquadro di altezza fissa (per le liste vuote).
+pub fn show_texture(ui: &mut egui::Ui, tex: &egui::TextureHandle, max_w: f32) -> egui::Response {
+    show_texture_fit(ui, tex, max_w, f32::MAX)
+}
+
+/// Centered message inside a fixed-height box (empty lists).
 pub fn empty_hint(ui: &mut egui::Ui, height: f32, text: &str) {
     ui.add_sized(
         [ui.available_width(), height],
-        egui::Label::new(egui::RichText::new(text).color(theme::SUBTEXT)),
+        egui::Label::new(egui::RichText::new(text).color(theme::subtext())).wrap(),
     );
 }

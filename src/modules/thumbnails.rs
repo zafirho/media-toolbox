@@ -1,10 +1,5 @@
-//! Anteprime in Esplora risorse: unisce thumbnail_fix.py e thumbnail_windows.py.
-//!
-//! Nota: il vecchio metodo con desktop.ini cambiava solo l'icona della CARTELLA, e i .thumb.bmp
-//! non venivano mai letti da Windows. Qui invece:
-//!  - per MP4/M4V/MOV la copertina viene incorporata nel file (Esplora la mostra come miniatura);
-//!  - per gli altri formati si crea un JPG accanto al video;
-//!  - si puo' svuotare la cache delle miniature di Windows.
+//! Explorer thumbnails for videos: embeds a cover picture in MP4/M4V/MOV files (Windows Explorer
+//! shows it as the thumbnail), creates a JPG next to other formats, clears the thumbnail cache.
 
 use std::path::{Path, PathBuf};
 
@@ -13,7 +8,8 @@ use anyhow::Result;
 use crate::core::ffmpeg::{Ff, VIDEO_EXTS, has_ext, p, s};
 use crate::core::job::Job;
 use crate::theme;
-use crate::widgets::FileList;
+use crate::tr;
+use crate::widgets::{self, FileList};
 
 use super::{Category, Env, Tool};
 
@@ -40,7 +36,7 @@ pub struct Thumbnails {
 impl Thumbnails {
     pub fn new(ctx: &egui::Context) -> Self {
         Thumbnails {
-            list: FileList::new(VIDEO_EXTS, "video"),
+            list: FileList::new(VIDEO_EXTS, "Videos"),
             mode: Mode::Embed,
             at_percent: true,
             seconds: 5.0,
@@ -90,7 +86,8 @@ fn grab_jpg(ff: &Ff, video: &Path, t: f64, out: &Path) -> Result<()> {
         let (ok2, _, err2) = ff.exec(&args)?;
         if !ok2 {
             anyhow::bail!(
-                "estrazione fotogramma fallita: {}",
+                "{}: {}",
+                tr!("Frame extraction failed"),
                 crate::core::proc::tail(&format!("{err}\n{err2}"), 3)
             );
         }
@@ -163,7 +160,7 @@ fn embed(ff: &Ff, job: &Job, video: &Path, t: f64, backup: bool) -> Result<()> {
     let meta = std::fs::metadata(video)?;
     if backup {
         let bak = video.with_file_name(format!(
-            "{}.originale.{ext}",
+            "{}.original.{ext}",
             video.file_stem().unwrap_or_default().to_string_lossy()
         ));
         std::fs::rename(video, &bak)?;
@@ -182,7 +179,7 @@ fn embed(ff: &Ff, job: &Job, video: &Path, t: f64, backup: bool) -> Result<()> {
 /// Elimina thumbcache_*.db (quelle in uso restano: si liberano al riavvio di Esplora).
 fn clear_cache() -> String {
     let Some(local) = std::env::var_os("LOCALAPPDATA") else {
-        return "Cartella della cache non trovata.".into();
+        return tr!("Cache folder not found.").into();
     };
     let dir = PathBuf::from(local)
         .join("Microsoft")
@@ -201,7 +198,11 @@ fn clear_cache() -> String {
             }
         }
     }
-    format!("Cache: {ok} file eliminati, {busy} in uso (si svuotano riavviando Esplora risorse).")
+    tr!(
+        "Cache: {ok} files deleted, {busy} in use (they are freed by restarting Explorer).",
+        ok = ok,
+        busy = busy
+    )
 }
 
 impl Tool for Thumbnails {
@@ -209,7 +210,7 @@ impl Tool for Thumbnails {
         "thumbnails"
     }
     fn name(&self) -> &'static str {
-        "Miniature in Esplora"
+        tr!("Explorer thumbnails")
     }
     fn icon(&self) -> &'static str {
         "🖼"
@@ -218,7 +219,9 @@ impl Tool for Thumbnails {
         Category::Video
     }
     fn description(&self) -> &'static str {
-        "Fa comparire le anteprime dei video in Esplora risorse: incorpora la copertina negli MP4 (senza ricodificare) o crea un JPG accanto ai video; svuota la cache delle miniature."
+        tr!(
+            "Makes video previews appear in Windows Explorer: embeds a cover picture in MP4 files (no re-encoding) or creates a JPG next to the videos; clears the thumbnail cache."
+        )
     }
     fn busy(&self) -> bool {
         self.job.is_running()
@@ -227,92 +230,112 @@ impl Tool for Thumbnails {
         self.list.add(paths);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, env: &Env) {
+    fn ui(&mut self, ui: &mut egui::Ui, _env: &Env) {
         let running = self.job.is_running();
-        self.list.toolbar(ui, !running);
-        theme::hint(
+        widgets::two_columns(
             ui,
-            "Tieni premuto Maiusc mentre scegli una cartella per includere anche le sottocartelle.",
+            |ui| {
+                theme::group(ui, tr!("Videos"), |ui| {
+                    self.list.toolbar(ui, !running);
+                    self.list
+                        .list(ui, widgets::list_height(ui, 0.4, 200.0), |ui, _, p| {
+                            if has_ext(p, EMBED_EXTS) {
+                                ui.colored_label(theme::success(), tr!("cover"));
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(tr!("JPG only")).color(theme::subtext()),
+                                );
+                            }
+                        });
+                });
+            },
+            |ui| {
+                theme::group(ui, tr!("Method"), |ui| {
+                    ui.add_enabled_ui(!running, |ui| {
+                        ui.radio_value(&mut self.mode, Mode::Embed, tr!("Embed the cover in MP4/M4V/MOV files (recommended); create a JPG for other formats"));
+                        ui.radio_value(&mut self.mode, Mode::Jpg, tr!("Only create a JPG next to each video (videos are not modified)"));
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(tr!("Frame taken at"));
+                            ui.radio_value(&mut self.at_percent, true, "");
+                            ui.add_enabled(self.at_percent, egui::DragValue::new(&mut self.percent).range(0.0..=95.0).suffix(" %"));
+                            ui.label(tr!("of the length, or at second"));
+                            ui.radio_value(&mut self.at_percent, false, "");
+                            ui.add_enabled(!self.at_percent, egui::DragValue::new(&mut self.seconds).range(0.0..=36000.0));
+                        });
+                        ui.checkbox(&mut self.skip_existing, tr!("Skip videos that already have a cover / a JPG"));
+                        if self.mode == Mode::Embed {
+                            ui.checkbox(&mut self.backup, tr!("Keep a copy of the original (.original.mp4)"));
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                theme::group(ui, tr!("Windows thumbnail cache"), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(format!("🧹 {}", tr!("Clear thumbnail cache"))).clicked() {
+                            self.cache_msg = clear_cache();
+                        }
+                        if cfg!(windows) && ui.button(format!("⟳ {}", tr!("Restart Explorer"))).on_hover_text(tr!("Closes and reopens explorer.exe (open Explorer windows will close)")).clicked() {
+                            let _ = crate::core::proc::command("cmd").args(["/C", "taskkill /f /im explorer.exe & start explorer.exe"]).spawn();
+                        }
+                    });
+                    if !self.cache_msg.is_empty() {
+                        theme::hint(ui, &self.cache_msg);
+                    }
+                    theme::hint(
+                        ui,
+                        tr!(
+                            "AVI/DivX/MKV files cannot carry a cover that Windows reads: for native previews of those formats install a free Explorer extension such as Icaros."
+                        ),
+                    );
+                });
+            },
         );
-        self.list.list(ui, 150.0, |ui, _, p| {
-            if has_ext(p, EMBED_EXTS) {
-                ui.colored_label(theme::SUCCESS, "copertina");
-            } else {
-                ui.label(egui::RichText::new("solo JPG").color(theme::SUBTEXT));
-            }
-        });
-        theme::section(ui, "Metodo");
-        ui.add_enabled_ui(!running, |ui| {
-            ui.radio_value(&mut self.mode, Mode::Embed, "Incorpora la copertina nei file MP4/M4V/MOV (consigliato); per gli altri formati crea un JPG");
-            ui.radio_value(&mut self.mode, Mode::Jpg, "Crea solo un JPG accanto a ogni video (non modifica i video)");
-            ui.horizontal(|ui| {
-                ui.label("Fotogramma:");
-                ui.radio_value(&mut self.at_percent, true, "al");
-                ui.add_enabled(self.at_percent, egui::DragValue::new(&mut self.percent).range(0.0..=95.0).suffix(" %"));
-                ui.label("della durata, oppure");
-                ui.radio_value(&mut self.at_percent, false, "al secondo");
-                ui.add_enabled(!self.at_percent, egui::DragValue::new(&mut self.seconds).range(0.0..=36000.0));
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.skip_existing, "Salta i video che hanno già una copertina / un JPG");
-                if self.mode == Mode::Embed {
-                    ui.checkbox(&mut self.backup, "Conserva una copia dell'originale (.originale.mp4)");
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui, env: &Env) {
+        let running = self.job.is_running();
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let reason = if env.deps.ff().is_none() { tr!("ffmpeg is missing") } else if self.list.files.is_empty() { tr!("Add at least one video") } else { "" };
+                if theme::primary(ui, &format!("🖼  {}", tr!("Create thumbnails")), !running && reason.is_empty(), reason) {
+                    let (ff, files) = (env.deps.ff().unwrap(), self.list.files.clone());
+                    let (mode, at_pct, pct, secs, skip, backup) = (self.mode, self.at_percent, self.percent, self.seconds, self.skip_existing, self.backup);
+                    self.job.start(tr!("Thumbnails…"), move |job| {
+                        let (mut done, mut skipped, mut errors) = (0, 0, 0);
+                        for (i, v) in files.iter().enumerate() {
+                            job.check()?;
+                            job.progress(i as f32 / files.len() as f32);
+                            let name = v.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                            job.status(format!("[{}/{}] {name}", i + 1, files.len()));
+                            let res = (|| -> Result<bool> {
+                                let dur = ff.probe(v).map(|i| i.duration).unwrap_or(0.0);
+                                let t = if at_pct { dur * pct / 100.0 } else { secs.min((dur - 0.5).max(0.0)) };
+                                if mode == Mode::Embed && has_ext(v, EMBED_EXTS) {
+                                    if skip && has_cover(&ff, v) {
+                                        return Ok(false);
+                                    }
+                                    embed(&ff, job, v, t, backup)?;
+                                } else {
+                                    let jpg = v.with_extension("jpg");
+                                    if skip && jpg.exists() {
+                                        return Ok(false);
+                                    }
+                                    grab_jpg(&ff, v, t, &jpg)?;
+                                }
+                                Ok(true)
+                            })();
+                            match res {
+                                Ok(true) => { done += 1; job.log(format!("✔ {name}")); }
+                                Ok(false) => { skipped += 1; job.log(format!("— {name} ({})", tr!("already there"))); }
+                                Err(e) => { errors += 1; job.log(format!("✖ {name}: {e:#}")); }
+                            }
+                        }
+                        Ok(tr!("{d} created, {s} skipped, {e} errors. If Explorer still shows the old icons, clear the cache.", d = done, s = skipped, e = errors))
+                    });
                 }
             });
         });
-        theme::hint(
-            ui,
-            "Per AVI/DivX/MKV le miniature native richiedono un'estensione di Esplora come Icaros (gratuita): i file non possono contenere una copertina leggibile da Windows.",
-        );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let can = !running && !self.list.files.is_empty() && env.deps.ff().is_some();
-            if theme::primary(ui, "🖼  Crea miniature", can) {
-                let (ff, files) = (env.deps.ff().unwrap(), self.list.files.clone());
-                let (mode, at_pct, pct, secs, skip, backup) = (self.mode, self.at_percent, self.percent, self.seconds, self.skip_existing, self.backup);
-                self.job.start("Miniature…", move |job| {
-                    let (mut done, mut skipped, mut errors) = (0, 0, 0);
-                    for (i, v) in files.iter().enumerate() {
-                        job.check()?;
-                        job.progress(i as f32 / files.len() as f32);
-                        let name = v.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                        job.status(format!("[{}/{}] {name}", i + 1, files.len()));
-                        let res = (|| -> Result<bool> {
-                            let dur = ff.probe(v).map(|i| i.duration).unwrap_or(0.0);
-                            let t = if at_pct { dur * pct / 100.0 } else { secs.min((dur - 0.5).max(0.0)) };
-                            if mode == Mode::Embed && has_ext(v, EMBED_EXTS) {
-                                if skip && has_cover(&ff, v) {
-                                    return Ok(false);
-                                }
-                                embed(&ff, job, v, t, backup)?;
-                            } else {
-                                let jpg = v.with_extension("jpg");
-                                if skip && jpg.exists() {
-                                    return Ok(false);
-                                }
-                                grab_jpg(&ff, v, t, &jpg)?;
-                            }
-                            Ok(true)
-                        })();
-                        match res {
-                            Ok(true) => { done += 1; job.log(format!("✔ {name}")); }
-                            Ok(false) => { skipped += 1; job.log(format!("— {name} (già presente)")); }
-                            Err(e) => { errors += 1; job.log(format!("✖ {name}: {e:#}")); }
-                        }
-                    }
-                    Ok(format!("{done} create, {skipped} saltate, {errors} errori. Se Esplora mostra ancora le vecchie icone, svuota la cache."))
-                });
-            }
-            if ui.button("🧹 Svuota cache miniature").clicked() {
-                self.cache_msg = clear_cache();
-            }
-            if cfg!(windows) && ui.button("⟳ Riavvia Esplora risorse").on_hover_text("Chiude e riapre explorer.exe (le finestre di Esplora aperte si chiudono)").clicked() {
-                let _ = crate::core::proc::command("cmd").args(["/C", "taskkill /f /im explorer.exe & start explorer.exe"]).spawn();
-            }
-        });
-        if !self.cache_msg.is_empty() {
-            theme::hint(ui, &self.cache_msg);
-        }
         self.job.ui(ui);
     }
 }

@@ -1,4 +1,4 @@
-//! Lavori in background con avanzamento, registro, annullamento.
+//! Background jobs with progress, log and cancellation.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,7 +65,8 @@ impl Job {
                 Ok(Ok(msg)) => Ok(msg),
                 Ok(Err(e)) => Err(format!("{e:#}")),
                 Err(p) => Err(format!(
-                    "Errore interno: {}",
+                    "{}: {}",
+                    crate::tr!("Internal error"),
                     p.downcast_ref::<String>()
                         .cloned()
                         .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
@@ -76,7 +77,7 @@ impl Job {
             me.with(|s| {
                 s.running = false;
                 s.result = Some(match res {
-                    Err(_) if cancelled => Err("Annullato.".into()),
+                    Err(_) if cancelled => Err(crate::tr!("Cancelled.").into()),
                     r => r,
                 });
                 if matches!(s.result, Some(Ok(_))) {
@@ -99,7 +100,7 @@ impl Job {
     /// Errore "Annullato" se l'utente ha premuto Annulla.
     pub fn check(&self) -> anyhow::Result<()> {
         if self.cancelled() {
-            anyhow::bail!("Annullato.")
+            anyhow::bail!(crate::tr!("Cancelled."))
         }
         Ok(())
     }
@@ -135,7 +136,7 @@ impl Job {
         self.with(|s| s.result.clone())
     }
 
-    /// Pannello standard: barra, stato, annulla, esito, registro.
+    /// Progress / result panel (shown in the module's bottom bar).
     pub fn ui(&self, ui: &mut egui::Ui) {
         let (running, progress, status, result, outputs, log_len, elapsed, speed) =
             self.with(|s| {
@@ -153,13 +154,18 @@ impl Job {
         if !running && result.is_none() && log_len == 0 {
             return;
         }
-        theme::card(ui, |ui| {
+        ui.vertical(|ui| {
             if running {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(&status);
+                    ui.add(egui::Label::new(egui::RichText::new(&status).strong()).truncate());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("■ Annulla").clicked() {
+                        let b = egui::Button::new(
+                            egui::RichText::new(format!("■ {}", crate::tr!("Cancel")))
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(theme::error());
+                        if ui.add(b).clicked() {
                             self.cancel();
                         }
                     });
@@ -167,63 +173,73 @@ impl Job {
                 let mut text = format!("{:.1}%", progress * 100.0);
                 if progress > 0.01 && elapsed > 3.0 {
                     let rest = elapsed / progress * (1.0 - progress);
-                    text += &format!("  ·  circa {} rimasti", fmt_secs(rest as f64));
+                    text += &crate::tr!("  ·  about {t} left", t = fmt_secs(rest as f64));
                 }
                 if !speed.is_empty() {
-                    text += &format!("  ·  velocità {speed}");
+                    text += &crate::tr!("  ·  speed {s}", s = speed);
                 }
-                ui.add(egui::ProgressBar::new(progress).text(text));
+                ui.add(
+                    egui::ProgressBar::new(progress)
+                        .text(text)
+                        .desired_height(22.0),
+                );
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(250));
             } else if let Some(r) = &result {
-                match r {
+                ui.horizontal_wrapped(|ui| match r {
                     Ok(msg) => {
-                        ui.colored_label(theme::SUCCESS, format!("✔ {msg}"));
+                        ui.colored_label(
+                            theme::success(),
+                            egui::RichText::new(format!("✔ {msg}")).strong(),
+                        );
                     }
                     Err(msg) => {
-                        ui.colored_label(theme::ERROR, format!("✖ {msg}"));
+                        ui.colored_label(
+                            theme::error(),
+                            egui::RichText::new(format!("✖ {msg}")).strong(),
+                        );
                     }
-                }
+                });
                 if !outputs.is_empty() {
                     ui.horizontal_wrapped(|ui| {
-                        for o in outputs.iter().take(6) {
+                        if let Some(o) = outputs.first() {
+                            if o.is_file()
+                                && theme::accent_button(ui, &format!("▶ {}", crate::tr!("Open")))
+                                    .clicked()
+                            {
+                                let _ = open::that_detached(o);
+                            }
+                        }
+                        for o in outputs.iter().take(5) {
                             let name = o
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_default();
                             if ui
                                 .button(format!("📂 {name}"))
-                                .on_hover_text(o.display().to_string())
+                                .on_hover_text(crate::tr!("Show in Explorer"))
                                 .clicked()
                             {
                                 crate::core::proc::reveal(o);
-                            }
-                        }
-                        if let Some(o) = outputs.first() {
-                            if o.is_file() && ui.button("▶ Apri").clicked() {
-                                let _ = open::that_detached(o);
                             }
                         }
                     });
                 }
             }
             if log_len > 0 {
-                egui::CollapsingHeader::new(format!("Registro ({log_len} righe)"))
+                egui::CollapsingHeader::new(crate::tr!("Log ({n} lines)", n = log_len))
                     .id_salt(Arc::as_ptr(&self.st) as usize)
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
-                            .max_height(220.0)
+                            .max_height(200.0)
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
                                 let text = self.with(|s| s.log.join("\n"));
                                 ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(text).monospace().size(11.5),
-                                    )
-                                    .wrap(),
+                                    egui::Label::new(egui::RichText::new(text).monospace()).wrap(),
                                 );
                             });
-                        if ui.small_button("Copia registro").clicked() {
+                        if ui.button(crate::tr!("Copy log")).clicked() {
                             let text = self.with(|s| s.log.join("\n"));
                             ui.ctx().copy_text(text);
                         }

@@ -21,5 +21,10 @@ MODULI
   Audio:  Microfono virtuale
   File:   Imposta data file, Estrattore HAR
 
-I file si possono trascinare direttamente sulla finestra.
-Impostazioni ed eventuali rapporti di errore: %LOCALAPPDATA%\MediaToolbox
+SUGGERIMENTI
+  - I file si possono trascinare direttamente sulla finestra.
+  - Ctrl + / Ctrl - cambiano la dimensione del testo, Ctrl 0 la ripristina. Lingua e tema
+    chiaro/scuro sono in Impostazioni (in basso a sinistra).
+  - Impostazioni ed eventuali rapporti di errore: %LOCALAPPDATA%\MediaToolbox
+
+Ti piace? Sostieni il progetto: https://ko-fi.com/zafirho
