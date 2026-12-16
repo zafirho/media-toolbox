@@ -64,6 +64,15 @@ jobs:
       - name: Compila
         run: cargo build --release
 
+      - name: Verifica che l'exe non richieda il runtime Visual C++
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $db = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $deps = & $db.FullName /dependents target\release\MediaToolbox.exe
+          $deps
+          if ($deps -match 'VCRUNTIME|MSVCP') { throw "L'exe dipende ancora dal runtime Visual C++" }
+
       - name: Scarica modello
         uses: actions/download-artifact@v4
         continue-on-error: true
