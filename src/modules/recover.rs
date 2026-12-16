@@ -463,13 +463,15 @@ fn timeline_fix(ff: &Ff, job: &Job, path: &Path, out: &Path, base: f32, span: f3
     let fps = if info.fps > 0.0 && !info.fps_str.is_empty() { info.fps_str.clone() } else { "30".into() };
     let (w, h) = ((info.disp_width.max(2) & !1), (info.disp_height.max(2) & !1));
     let vf = format!(
-        "fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+        "fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease:out_range=tv,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
     );
     let args = vec![
         s("-y"), s("-fflags"), s("+genpts+discardcorrupt"), s("-i"), p(path),
         s("-map"), s("0:v:0"), s("-map"), s("0:a:0?"), s("-map_metadata"), s("0"),
         s("-vf"), vf, s("-fps_mode"), s("cfr"),
         s("-c:v"), s("libx264"), s("-preset"), s("medium"), s("-crf"), s("18"),
+        s("-profile:v"), s("high"), s("-color_range"), s("tv"), s("-colorspace"), s("bt709"),
+        s("-color_primaries"), s("bt709"), s("-color_trc"), s("bt709"),
         s("-af"), s("aresample=async=1000:first_pts=0,apad"),
         s("-c:a"), s("aac"), s("-b:a"), s("192k"), s("-ar"), s("48000"),
         s("-shortest"), s("-movflags"), s("+faststart"), p(out),
@@ -868,6 +870,7 @@ pub struct Recover {
     reference: Option<PathBuf>,
     fps: f64,
     repair: bool,
+    rebuild_all: bool,
     job: Job,
 }
 
@@ -878,6 +881,7 @@ impl Recover {
             reference: None,
             fps: 30.0,
             repair: true,
+            rebuild_all: false,
             job: Job::new(ctx),
         }
     }
@@ -923,6 +927,8 @@ impl Tool for Recover {
                 theme::group(ui, tr!("Options"), |ui| {
                     ui.add_enabled_ui(!running, |ui| {
                         ui.checkbox(&mut self.repair, tr!("Also try to recover (otherwise diagnosis only)"));
+                        ui.add_enabled(self.repair, egui::Checkbox::new(&mut self.rebuild_all, tr!("Rebuild also the files that look healthy (maximum compatibility)")))
+                            .on_hover_text(tr!("Re-encodes into a standard MP4 that every player handles: H.264 at constant frame rate, standard colour range, AAC 48 kHz. Useful when a player still freezes or crashes on a file that seems fine."));
                         ui.add_space(6.0);
                         widgets::file_row(ui, tr!("Reference video:"), &mut self.reference, tr!("Videos"), crate::core::ffmpeg::VIDEO_EXTS);
                         theme::hint(ui, tr!("A video that plays, recorded with the SAME settings (same app/camera, codec, resolution). Needed only when the broken file lacks the codec parameters (typical after a crash)."));
@@ -958,12 +964,13 @@ impl Tool for Recover {
                     format!("🔬  {}", tr!("Diagnose only"))
                 };
                 if theme::primary(ui, &label, !running && reason.is_empty(), reason) {
-                    let (ff, files, r, fps, rep) = (
+                    let (ff, files, r, fps, rep, all) = (
                         env.deps.ff().unwrap(),
                         self.list.files.clone(),
                         self.reference.clone(),
                         self.fps,
                         self.repair,
+                        self.rebuild_all,
                     );
                     self.job.start(tr!("Diagnosis…"), move |job| {
                         let mut summary = Vec::new();
@@ -976,8 +983,12 @@ impl Tool for Recover {
                                 f.file_name().unwrap_or_default().to_string_lossy()
                             ));
                             job.progress(i as f32 / files.len() as f32);
-                            let d = diagnose(&ff, job, f)?;
+                            let mut d = diagnose(&ff, job, f)?;
                             let mut rec = None;
+                            if rep && all && d.esito == Esito::Healthy {
+                                // rebuilt the same way as a broken timeline
+                                d.esito = Esito::Timeline;
+                            }
                             if rep && d.esito != Esito::Healthy {
                                 rec = repair(&ff, job, f, &d, r.as_deref(), fps)?;
                                 if let Some(o) = &rec {
@@ -1092,5 +1103,32 @@ mod tests {
         assert!(timeline_issues(&ff, &out).is_empty(), "{:?}", timeline_issues(&ff, &out));
         let info = ff.probe(&out).unwrap();
         assert!((info.duration - 9.0).abs() < 0.3, "{}", info.duration);
+    }
+
+    /// "Rebuild also healthy files": a full-range 540x960 phone video with
+    /// 44.1 kHz audio becomes a standard MP4.
+    #[test]
+    fn rebuild_for_compatibility() {
+        let Some((ff, _)) = media() else { return };
+        let dir = std::env::temp_dir().join("mt_compat");
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("phone.mp4");
+        let a: Vec<String> = ["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=540x960:rate=30", "-f", "lavfi", "-i",
+            "sine=r=44100", "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuvj420p", "-c:a", "aac", "-shortest", src.to_str().unwrap()]
+            .iter().map(|x| x.to_string()).collect();
+        let (ok, _, e) = ff.exec(&a).unwrap();
+        assert!(ok, "{e}");
+        let job = Job::new(&egui::Context::default());
+        let mut d = diagnose(&ff, &job, &src).unwrap();
+        assert_eq!(d.esito, Esito::Healthy);
+        d.esito = Esito::Timeline;
+        let out = repair(&ff, &job, &src, &d, None, 30.0).unwrap().unwrap();
+        let (_, o, _) = crate::core::proc::run_capture(&ff.ffprobe, &["-v", "error", "-show_entries",
+            "stream=pix_fmt,color_range,sample_rate,width,height", "-of", "compact", out.to_str().unwrap()]
+            .iter().map(|x| x.to_string()).collect::<Vec<_>>()).unwrap();
+        let o = String::from_utf8_lossy(&o);
+        assert!(o.contains("pix_fmt=yuv420p") && o.contains("color_range=tv"), "{o}");
+        assert!(o.contains("width=540") && o.contains("height=960"), "{o}");
+        assert!(o.contains("sample_rate=48000"), "{o}");
     }
 }

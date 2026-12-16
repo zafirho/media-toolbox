@@ -1274,4 +1274,6 @@ pub static PAIRS: &[(&str, &str)] = &[
     ("{n} frames", "{n} fotogrammi"),
     ("{r} of {n} videos analysed", "{r} di {n} video analizzati"),
     ("{s} frames will be saved (out of {t} checked)", "Verranno salvati {s} fotogrammi (su {t} esaminati)"),
+    ("Rebuild also the files that look healthy (maximum compatibility)", "Ricostruisci anche i file che sembrano sani (massima compatibilità)"),
+    ("Re-encodes into a standard MP4 that every player handles: H.264 at constant frame rate, standard colour range, AAC 48 kHz. Useful when a player still freezes or crashes on a file that seems fine.", "Ricodifica in un MP4 standard che ogni lettore gestisce: H.264 a frame rate costante, gamma colori standard, AAC 48 kHz. Utile quando un lettore si blocca o va in crash su un file che sembra a posto."),
 ];
