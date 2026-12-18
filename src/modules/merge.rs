@@ -456,9 +456,10 @@ impl Merge {
         self.scroll_to = ids.first().copied();
     }
 
-    fn list_ui(&mut self, ui: &mut egui::Ui, height: f32, tw: u32, th: u32) {
+    /// Buttons and hint to move the selected files (above list and preview,
+    /// so the two columns start at the same height).
+    fn move_bar(&mut self, ui: &mut egui::Ui) {
         let p = theme::pal();
-        let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
         // bar to move the selection
         let has_sel = !self.sel.is_empty();
         ui.horizontal_wrapped(|ui| {
@@ -484,7 +485,12 @@ impl Merge {
             };
             ui.label(egui::RichText::new(msg).color(if has_sel { p.accent } else { p.subtext }));
         });
-        ui.add_space(2.0);
+    }
+
+    fn list_ui(&mut self, ui: &mut egui::Ui, height: f32, tw: u32, th: u32) {
+        let p = theme::pal();
+        let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        let has_sel = !self.sel.is_empty();
         egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(4).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_min_height(height);
@@ -602,9 +608,14 @@ impl Merge {
         });
     }
 
-    fn preview_ui(&mut self, ui: &mut egui::Ui, tw: u32, th: u32, big_w: u32, height: f32) {
+    /// `same_height`: as tall as the list next to it (wide window).
+    fn preview_ui(&mut self, ui: &mut egui::Ui, tw: u32, th: u32, big_w: u32, height: f32, same_height: bool) {
         let p = theme::pal();
         theme::card(ui, |ui| {
+            if same_height {
+                // list frame: height + 2×4 margin + 2×1 border; card: 2×14 margin + 2×1 border
+                ui.set_min_height(height + 10.0 - 30.0);
+            }
             ui.label(
                 egui::RichText::new(tr!("Preview of the final video"))
                     .size(17.0)
@@ -852,6 +863,8 @@ impl Tool for Merge {
             }
             ui.add_space(4.0);
 
+            self.move_bar(ui);
+            ui.add_space(2.0);
             let height = widgets::list_height(ui, 0.58, 320.0);
             let wide = ui.available_width() >= 950.0;
             if wide {
@@ -859,12 +872,12 @@ impl Tool for Merge {
                 ui.horizontal_top(|ui| {
                     let td = egui::Layout::top_down(egui::Align::Min);
                     ui.allocate_ui_with_layout(egui::vec2(left_w, height + 10.0), td, |ui| self.list_ui(ui, height, tw, th));
-                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height + 10.0), td, |ui| self.preview_ui(ui, tw, th, big_w, height));
+                    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height + 10.0), td, |ui| self.preview_ui(ui, tw, th, big_w, height, true));
                 });
             } else {
                 self.list_ui(ui, height, tw, th);
                 ui.add_space(8.0);
-                self.preview_ui(ui, tw, th, big_w, height);
+                self.preview_ui(ui, tw, th, big_w, height, false);
             }
 
             ui.add_space(8.0);
