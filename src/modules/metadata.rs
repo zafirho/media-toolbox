@@ -742,6 +742,8 @@ impl MetaEditor {
                     Ok(msg) => {
                         ok += 1;
                         job.log(format!("✔ {name}"));
+                        // the dates shown in the lists must be read again
+                        crate::core::fileinfo::forget(f);
                         for l in msg.lines().filter(|l| l.contains("Warning")) {
                             job.log(format!("   {l}"));
                         }

@@ -435,6 +435,8 @@ impl Tool for FileDates {
                                         .map(|t| t.format("%d/%m/%Y %H:%M:%S").to_string())
                                         .unwrap_or_default();
                                     job.log(format!("✔ {name} → {t}"));
+                                    // the dates shown in the lists must be read again
+                                    crate::core::fileinfo::forget(f);
                                 }
                                 Err(e) => {
                                     err += 1;

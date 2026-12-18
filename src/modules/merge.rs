@@ -1,6 +1,7 @@
 //! Merge videos and photos into one video.
 //!
-//! - list reordered by dragging, with multi-selection (Ctrl/Shift), Delete, Ctrl+A;
+//! - list reordered by "select, then Move here", arrows and keyboard, with
+//!   multi-selection (Ctrl/Shift), Delete, Ctrl+A;
 //! - every thumbnail and the large preview are produced with the SAME ffmpeg chain used for
 //!   the final render (rotation + fit to the output frame), so what you see is what you get;
 //! - render without timeline gaps: every piece gets exactly the same length for audio and video,
@@ -208,7 +209,10 @@ pub struct Merge {
     sel: HashSet<u64>,
     focus: Option<u64>,
     anchor: Option<usize>,
-    dragging: Option<Vec<u64>>,
+    /// row to bring into view after a move
+    scroll_to: Option<u64>,
+    /// what the last sort did, shown above the list
+    sort_note: Option<String>,
     layout: Layout,
     vol: Vol,
     out: Option<PathBuf>,
@@ -227,7 +231,8 @@ impl Merge {
             sel: HashSet::new(),
             focus: None,
             anchor: None,
-            dragging: None,
+            scroll_to: None,
+            sort_note: None,
             layout: Layout { orient: Orient::Auto, res: 0, photo: Frame::Blur, video: Frame::Fit },
             vol: Vol::Off,
             out: None,
@@ -423,27 +428,82 @@ impl Merge {
         self.items = rest;
     }
 
+    /// Moves the selected items one step up/down, or to the top/bottom.
+    fn nudge(&mut self, how: i32) {
+        let ids: Vec<u64> = self.items.iter().filter(|i| self.sel.contains(&i.id)).map(|i| i.id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let first = self.items.iter().position(|i| ids.contains(&i.id)).unwrap();
+        let last = self.items.iter().rposition(|i| ids.contains(&i.id)).unwrap();
+        let n = self.items.len();
+        let to = match how {
+            -2 => 0,
+            2 => n,
+            -1 => first.saturating_sub(1),
+            _ => (last + 2).min(n),
+        };
+        self.move_block(&ids, to);
+        self.scroll_to = Some(if how < 0 { ids[0] } else { *ids.last().unwrap() });
+    }
+
+    /// The selected items take the place of row `target`.
+    fn move_to(&mut self, target: usize) {
+        let ids: Vec<u64> = self.items.iter().filter(|i| self.sel.contains(&i.id)).map(|i| i.id).collect();
+        let Some(first) = self.items.iter().position(|i| ids.contains(&i.id)) else { return };
+        let to = if target > first { target + 1 } else { target };
+        self.move_block(&ids, to);
+        self.scroll_to = ids.first().copied();
+    }
+
     fn list_ui(&mut self, ui: &mut egui::Ui, height: f32, tw: u32, th: u32) {
         let p = theme::pal();
         let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        // bar to move the selection
+        let has_sel = !self.sel.is_empty();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(has_sel, |ui| {
+                ui.label(tr!("Move:"));
+                if ui.button("⏫").on_hover_text(tr!("To the top (Ctrl+↑)")).clicked() {
+                    self.nudge(-2);
+                }
+                if ui.button("▲").on_hover_text(tr!("Up one place (↑)")).clicked() {
+                    self.nudge(-1);
+                }
+                if ui.button("▼").on_hover_text(tr!("Down one place (↓)")).clicked() {
+                    self.nudge(1);
+                }
+                if ui.button("⏬").on_hover_text(tr!("To the bottom (Ctrl+↓)")).clicked() {
+                    self.nudge(2);
+                }
+            });
+            let msg = if has_sel {
+                tr!("Now click “Move here” on the row where you want it, or use the arrows. Esc = deselect.")
+            } else {
+                tr!("Click a file to select it, then click “Move here” on the row where you want to put it.")
+            };
+            ui.label(egui::RichText::new(msg).color(if has_sel { p.accent } else { p.subtext }));
+        });
+        ui.add_space(2.0);
         egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(4).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_min_height(height);
             if self.items.is_empty() {
-                widgets::empty_hint(ui, height, tr!("Add videos and photos, or drag them onto the window. Then drag the rows to change the order."));
+                widgets::empty_hint(ui, height, tr!("Add videos and photos, or drag them onto the window."));
                 return;
             }
-            let out = egui::ScrollArea::vertical().id_salt("merge_list").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
-                let mut rects = Vec::with_capacity(self.items.len());
+            egui::ScrollArea::vertical().id_salt("merge_list").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
                 let mut action: Option<(usize, &'static str)> = None;
                 let n = self.items.len();
+                let scroll_to = self.scroll_to.take();
                 for idx in 0..n {
                     let it = self.items[idx].clone();
                     let w = ui.available_width();
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::click_and_drag());
-                    rects.push(rect);
-                    let selected = self.sel.contains(&it.id) || (self.sel.is_empty() && self.focus == Some(it.id));
-                    let being_dragged = self.dragging.as_ref().is_some_and(|d| d.contains(&it.id));
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::click());
+                    if scroll_to == Some(it.id) {
+                        ui.scroll_to_rect(rect, None);
+                    }
+                    let selected = self.sel.contains(&it.id);
                     let fill = if selected {
                         p.accent.gamma_multiply(if p.dark { 0.45 } else { 0.22 })
                     } else if resp.hovered() {
@@ -453,13 +513,15 @@ impl Merge {
                     } else {
                         p.panel
                     };
-                    ui.painter().rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), 6.0, if being_dragged { fill.gamma_multiply(0.4) } else { fill });
+                    ui.painter().rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), 6.0, fill);
                     if selected {
                         ui.painter().rect_stroke(rect.shrink(1.0), 6.0, egui::Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
                     }
                     // row contents (registered after the background: buttons stay clickable)
                     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 5.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-                    cui.label(egui::RichText::new("⠿").size(22.0).color(p.subtext)).on_hover_text(tr!("Drag to reorder"));
+                    // texts must not catch the click meant for the row
+                    cui.style_mut().interaction.selectable_labels = false;
+                    cui.label(egui::RichText::new(format!("{:>2}", idx + 1)).size(18.0).strong().color(if selected { p.accent } else { p.subtext }));
                     let key = Key { path: it.path.clone(), rot: it.rot, frame: self.frame_of(&it), tw, th, w: THUMB_W };
                     let th_h = 63.0;
                     let th_w = th_h * tw as f32 / th as f32;
@@ -471,14 +533,19 @@ impl Merge {
                             cui.put(r, egui::Spinner::new());
                         }
                     }
+                    let moving_target = has_sel && !selected;
+                    let right_w = if moving_target { 140.0 } else { 130.0 };
                     cui.vertical(|ui| {
-                        ui.set_width((ui.available_width() - 170.0).max(120.0));
+                        ui.set_width((ui.available_width() - right_w).max(120.0));
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         let name = it.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                        ui.add(egui::Label::new(egui::RichText::new(format!("{:>2}. {name}", idx + 1)).strong()).truncate()).on_hover_text(it.path.display().to_string());
+                        ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate().selectable(false)).on_hover_text(it.path.display().to_string());
+                        // type, date (and where it comes from)
+                        crate::core::fileinfo::info_line(ui, &it.path, 13.0);
                         ui.horizontal(|ui| {
                             if it.image {
-                                ui.label(egui::RichText::new(format!("🖼 {}", tr!("Photo"))).color(p.info));
                                 let mut d = it.dur;
+                                ui.label(egui::RichText::new(tr!("on screen")).size(13.0).color(p.subtext));
                                 if ui.add(egui::DragValue::new(&mut d).range(0.5..=600.0).speed(0.1).suffix(" s")).on_hover_text(tr!("How long the photo stays on screen")).changed() {
                                     self.items[idx].dur = d;
                                 }
@@ -486,10 +553,10 @@ impl Merge {
                                 match self.info(&it) {
                                     Some(i) => {
                                         let audio = if i.audio_streams > 0 { "" } else { tr!(" · no audio") };
-                                        ui.label(egui::RichText::new(format!("▶ {} · {}x{}{audio}", fmt_secs(i.duration), i.disp_width, i.disp_height)).color(p.subtext));
+                                        ui.label(egui::RichText::new(format!("▶ {} · {}x{}{audio}", fmt_secs(i.duration), i.disp_width, i.disp_height)).size(13.0).color(p.subtext));
                                     }
                                     None if self.infos.contains_key(&it.path) => { ui.colored_label(p.error, tr!("unreadable file")); }
-                                    None => { ui.label(egui::RichText::new(tr!("reading…")).color(p.subtext)); }
+                                    None => { ui.label(egui::RichText::new(tr!("reading…")).size(13.0).color(p.subtext)); }
                                 }
                             }
                             if it.rot != 0 {
@@ -498,21 +565,20 @@ impl Merge {
                         });
                     });
                     cui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕").on_hover_text(tr!("Remove from the list")).clicked() { action = Some((idx, "del")); }
-                        if ui.button("↻").on_hover_text(tr!("Rotate 90° clockwise")).clicked() { action = Some((idx, "cw")); }
-                        if ui.button("↺").on_hover_text(tr!("Rotate 90° counter-clockwise")).clicked() { action = Some((idx, "ccw")); }
+                        if !moving_target {
+                            if ui.button("✕").on_hover_text(tr!("Remove from the list")).clicked() { action = Some((idx, "del")); }
+                            if ui.button("↻").on_hover_text(tr!("Rotate 90° clockwise")).clicked() { action = Some((idx, "cw")); }
+                            if ui.button("↺").on_hover_text(tr!("Rotate 90° counter-clockwise")).clicked() { action = Some((idx, "ccw")); }
+                        } else {
+                            let b = egui::Button::new(egui::RichText::new(format!("⤵ {}", tr!("Move here"))).color(egui::Color32::WHITE).strong())
+                                .fill(p.accent);
+                            if ui.add(b).on_hover_text(tr!("The selected files take this place; the others shift")).clicked() {
+                                action = Some((idx, "here"));
+                            }
+                        }
                     });
-                    // selection and dragging
                     if resp.clicked() {
                         action = Some((idx, if ctrl { "ctrl" } else if shift { "shift" } else { "click" }));
-                    }
-                    if resp.drag_started() {
-                        let ids: Vec<u64> = if self.sel.contains(&it.id) {
-                            self.items.iter().filter(|i| self.sel.contains(&i.id)).map(|i| i.id).collect()
-                        } else {
-                            vec![it.id]
-                        };
-                        self.dragging = Some(ids);
                     }
                 }
                 match action {
@@ -524,33 +590,16 @@ impl Merge {
                     }
                     Some((i, "cw")) => self.items[i].rot = (self.items[i].rot + 1) % 4,
                     Some((i, "ccw")) => self.items[i].rot = (self.items[i].rot + 3) % 4,
+                    Some((i, "here")) => self.move_to(i),
+                    Some((i, "click")) if self.sel.len() == 1 && self.sel.contains(&self.items[i].id) => {
+                        // second click on the selected row: deselect
+                        self.sel.clear();
+                    }
                     Some((i, m)) => self.click_row(i, m == "ctrl", m == "shift"),
                     None => {}
                 }
-                // drop position and auto-scroll
-                if let (Some(ids), Some(pos)) = (self.dragging.clone(), ui.ctx().pointer_interact_pos()) {
-                    let to = rects.iter().filter(|r| r.center().y < pos.y).count();
-                    let y = if to < rects.len() { rects[to].top() } else { rects.last().map(|r| r.bottom()).unwrap_or(0.0) };
-                    let x = rects.first().map(|r| r.x_range()).unwrap_or(egui::Rangef::new(0.0, 0.0));
-                    ui.painter().hline(x, y, egui::Stroke::new(4.0, p.accent));
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                    let clip = ui.clip_rect();
-                    if pos.y < clip.top() + 40.0 {
-                        ui.scroll_with_delta(egui::vec2(0.0, 12.0));
-                    } else if pos.y > clip.bottom() - 40.0 {
-                        ui.scroll_with_delta(egui::vec2(0.0, -12.0));
-                    }
-                    if ui.input(|i| i.pointer.any_released()) {
-                        self.move_block(&ids, to);
-                        self.dragging = None;
-                    }
-                }
             });
-            let _ = out;
         });
-        if self.dragging.is_some() && !ui.input(|i| i.pointer.any_down()) {
-            self.dragging = None;
-        }
     }
 
     fn preview_ui(&mut self, ui: &mut egui::Ui, tw: u32, th: u32, big_w: u32, height: f32) {
@@ -684,16 +733,6 @@ fn res_label(i: usize) -> String {
     }
 }
 
-fn file_time(p: &Path) -> std::time::SystemTime {
-    std::fs::metadata(p)
-        .map(|m| {
-            m.created()
-                .unwrap_or(std::time::UNIX_EPOCH)
-                .min(m.modified().unwrap_or(std::time::UNIX_EPOCH))
-        })
-        .unwrap_or(std::time::UNIX_EPOCH)
-}
-
 impl Tool for Merge {
     fn id(&self) -> &'static str {
         "merge"
@@ -738,6 +777,18 @@ impl Tool for Merge {
             if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
                 self.sel = self.items.iter().map(|i| i.id).collect();
             }
+            // arrows move the selected files; Ctrl+arrow = to the top/bottom
+            let (up, down, c, esc) = ui.input(|i| {
+                (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.modifiers.command, i.key_pressed(egui::Key::Escape))
+            });
+            if up {
+                self.nudge(if c { -2 } else { -1 });
+            } else if down {
+                self.nudge(if c { 2 } else { 1 });
+            }
+            if esc {
+                self.sel.clear();
+            }
         }
 
         ui.add_enabled_ui(!running, |ui| {
@@ -751,14 +802,32 @@ impl Tool for Merge {
                     self.add(v);
                 }
                 ui.separator();
-                if ui.button(format!("📅 {}", tr!("Sort by date"))).on_hover_text(tr!("Oldest first (date the file was created or last modified)")).clicked() {
-                    self.items.sort_by_key(|i| file_time(&i.path));
+                if ui
+                    .button(format!("📅 {}", tr!("Sort by date")))
+                    .on_hover_text(tr!("Oldest first. For each file the date shown under its name is used: date taken (photos) or recording date (videos) from the metadata; when missing, the date of the file."))
+                    .clicked()
+                {
+                    let infos: std::collections::HashMap<PathBuf, crate::core::fileinfo::Info> =
+                        self.items.iter().map(|i| (i.path.clone(), crate::core::fileinfo::get_now(&i.path))).collect();
+                    self.items.sort_by(|a, b| {
+                        let (x, y) = (&infos[&a.path], &infos[&b.path]);
+                        x.date.cmp(&y.date).then_with(|| a.path.file_name().cmp(&b.path.file_name()))
+                    });
+                    let from_file = infos.values().filter(|i| i.src == crate::core::fileinfo::Src::File).count();
+                    let meta = infos.len() - from_file;
+                    self.sort_note = Some(if from_file == 0 {
+                        tr!("Sorted by date, oldest first: all {n} files have the date taken / recording date in their metadata.", n = meta)
+                    } else {
+                        tr!("Sorted by date, oldest first: {m} files by the date in their metadata, {f} by the date of the file (no metadata, shown in orange: check them).", m = meta, f = from_file)
+                    });
                 }
                 if ui.button(format!("🔤 {}", tr!("Sort by name"))).clicked() {
                     self.items.sort_by_key(|i| i.path.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+                    self.sort_note = Some(tr!("Sorted by file name (A→Z).").to_string());
                 }
                 if ui.button(format!("⇅ {}", tr!("Reverse"))).clicked() {
                     self.items.reverse();
+                    self.sort_note = None;
                 }
                 if ui.add_enabled(!self.items.is_empty(), egui::Button::new(tr!("Clear list"))).clicked() {
                     self.items.clear();
@@ -772,7 +841,15 @@ impl Tool for Merge {
             if nsel > 1 {
                 info += &tr!(" · {n} selected", n = nsel);
             }
-            theme::hint(ui, &format!("{info}   ·   {}", tr!("Drag rows to reorder · Ctrl/Shift+click to select several · Del removes")));
+            theme::hint(ui, &format!("{info}   ·   {}", tr!("Ctrl/Shift+click to select several · Del removes")));
+            if let Some(n) = self.sort_note.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("ℹ {n}")).color(theme::pal().info));
+                    if ui.small_button("✕").clicked() {
+                        self.sort_note = None;
+                    }
+                });
+            }
             ui.add_space(4.0);
 
             let height = widgets::list_height(ui, 0.58, 320.0);
@@ -1376,6 +1453,36 @@ mod tests {
             m.items.iter().map(|i| i.id).collect::<Vec<_>>(),
             vec![4, 0, 2, 1, 3]
         );
+    }
+
+    #[test]
+    fn select_then_move_here() {
+        let mut m = Merge::new(&egui::Context::default());
+        for i in 0..6 {
+            m.items.push(Item { id: i, path: PathBuf::from(format!("{i}.jpg")), image: true, rot: 0, dur: 1.0 });
+        }
+        let ids = |m: &Merge| m.items.iter().map(|i| i.id).collect::<Vec<_>>();
+        // last file takes the place of the first
+        m.sel = [5].into_iter().collect();
+        m.move_to(0);
+        assert_eq!(ids(&m), vec![5, 0, 1, 2, 3, 4]);
+        // first file takes the place of the last
+        m.sel = [5].into_iter().collect();
+        m.move_to(5);
+        assert_eq!(ids(&m), vec![0, 1, 2, 3, 4, 5]);
+        // moving down: takes the place of row 3
+        m.sel = [1].into_iter().collect();
+        m.move_to(3);
+        assert_eq!(ids(&m), vec![0, 2, 3, 1, 4, 5]);
+        // arrows
+        m.nudge(-1);
+        assert_eq!(ids(&m), vec![0, 2, 1, 3, 4, 5]);
+        m.nudge(2);
+        assert_eq!(ids(&m), vec![0, 2, 3, 4, 5, 1]);
+        m.nudge(-2);
+        assert_eq!(ids(&m), vec![1, 0, 2, 3, 4, 5]);
+        m.nudge(1);
+        assert_eq!(ids(&m), vec![0, 1, 2, 3, 4, 5]);
     }
 
     #[test]

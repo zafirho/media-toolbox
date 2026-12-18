@@ -134,6 +134,15 @@ pub fn file_row(
         }
         path_label(ui, value, tr!("no file"));
     });
+    // essential information about the chosen file (type, date, size)
+    if let Some(p) = value.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+        if p.is_file() {
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                crate::core::fileinfo::info_line(ui, p, 13.0);
+            });
+        }
+    }
     changed
 }
 
@@ -294,33 +303,42 @@ impl FileList {
                     .show(ui, |ui| {
                         for i in 0..self.files.len() {
                             let path = self.files[i].clone();
-                            ui.horizontal(|ui| {
-                                let name = path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                let sel = self.selected == Some(i);
-                                let w = (ui.available_width() * 0.55).clamp(160.0, 520.0);
-                                let txt = egui::RichText::new(format!("{:>2}  {name}", i + 1));
-                                let txt = if sel {
-                                    txt.color(egui::Color32::WHITE)
-                                } else {
-                                    txt
-                                };
-                                let r = ui
-                                    .add(
-                                        egui::Button::selectable(sel, txt)
-                                            .truncate()
-                                            .right_text("")
-                                            .min_size(egui::vec2(w, 28.0)),
-                                    )
+                            let sel = self.selected == Some(i);
+                            // two lines: name, then type · date (source) · size
+                            let w = ui.available_width();
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 50.0), egui::Sense::click());
+                            let fill = if sel {
+                                p.accent.gamma_multiply(if p.dark { 0.45 } else { 0.22 })
+                            } else if resp.hovered() {
+                                p.hover
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+                            ui.painter().rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), 5.0, fill);
+                            if sel {
+                                ui.painter().rect_stroke(rect.shrink(1.0), 5.0, egui::Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
+                            }
+                            let mut cui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect.shrink2(egui::vec2(8.0, 3.0)))
+                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            );
+                            // texts must not catch the click meant for the row
+                            cui.style_mut().interaction.selectable_labels = false;
+                            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let tw = (cui.available_width() * 0.7).max(180.0).min(cui.available_width());
+                            cui.allocate_ui_with_layout(egui::vec2(tw, 44.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_width(tw);
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.add(egui::Label::new(egui::RichText::new(format!("{}. {name}", i + 1)).strong()).truncate().selectable(false))
                                     .on_hover_text(path.display().to_string());
-                                if r.clicked() && !sel {
-                                    self.selected = Some(i);
-                                    changed = true;
-                                }
-                                extra(ui, i, &path);
+                                crate::core::fileinfo::info_line(ui, &path, 13.0);
                             });
+                            extra(&mut cui, i, &path);
+                            if resp.clicked() && !sel {
+                                self.selected = Some(i);
+                                changed = true;
+                            }
                         }
                     });
             });

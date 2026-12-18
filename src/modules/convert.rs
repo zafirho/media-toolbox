@@ -413,8 +413,8 @@ impl Convert {
         theme::group(ui, tr!("Videos"), |ui| {
             list.toolbar(ui, !running);
             list.list(ui, h, |ui, _, path| {
+                // the size is already in the line under the name
                 let before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                ui.label(egui::RichText::new(fmt_size(before)).color(theme::subtext()));
                 match rows.get(path).unwrap_or(&St::Wait) {
                     St::Wait => {
                         ui.label(egui::RichText::new(tr!("waiting")).color(theme::subtext()));
